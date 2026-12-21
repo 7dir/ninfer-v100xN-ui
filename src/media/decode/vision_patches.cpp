@@ -2,13 +2,38 @@
 
 #include <algorithm>
 #include <array>
+#include <thread>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string_view>
 
 namespace ninfer::media::decode {
 namespace {
+
+// Each pass has independent rows. Only the submitting thread invokes the
+// cancellation callback. Joining before the next pass publishes every row.
+template<class Work>
+void resize_rows(int height, int width, const std::function<void()>& checkpoint,
+                 const Work& render) {
+    const int count = static_cast<std::size_t>(height)*width >= 262144 && height>=16 ? 6 : 1;
+    std::array<std::jthread,5> workers;
+    for (int i = 1; i < count; ++i) {
+        workers[i-1] = std::jthread([&,i](std::stop_token stop) {
+            for (int y = height*i/count; y < height*(i+1)/count; ++y) {
+                if (stop.stop_requested()) return;
+                render(y);
+            }
+        });
+    }
+    for (int y = 0; y < height/count; ++y) {
+        if (y % 16 == 0 && checkpoint) checkpoint();
+        render(y);
+    }
+    for (auto& worker : workers) if (worker.joinable()) worker.join();
+    if (checkpoint) checkpoint();
+}
 
 constexpr int kFactor=kVisionPatch*kVisionMerge;
 
@@ -20,6 +45,9 @@ std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view lab
 }
 
 int round_even(double value) { return static_cast<int>(std::nearbyint(value)); }
+// Vertical filtering accumulates in float. Widening the result before
+// rounding cannot add precision and prevents packed float conversion.
+int round_pixel(float value) { return static_cast<int>(std::nearbyint(value)); }
 
 double cubic(double x) {
     // Torchvision's antialiased bicubic path uses the Keys/Pillow coefficient.
@@ -88,6 +116,12 @@ void write_patch(const std::array<const Image*, kVisionTemporal>& frames, int gr
     std::size_t local          = 0;
     for (int channel = 0; channel < 3; ++channel) {
         for (int temporal = 0; temporal < kVisionTemporal; ++temporal) {
+            if (temporal && frames[0] == frames[1]) {
+                constexpr auto plane = kVisionPatch * kVisionPatch;
+                std::copy_n(destination + local - plane, plane, destination + local);
+                local += plane;
+                continue;
+            }
             const Image& frame = *frames[static_cast<std::size_t>(temporal)];
             for (int y = 0; y < kVisionPatch; ++y) {
                 const std::uint8_t* source =
@@ -161,60 +195,72 @@ ImageSize smart_resize_video(int frames, int height, int width, std::uint64_t mi
 Image resize_bicubic(const Image& input, ImageSize size,
                                     const std::function<void()>& checkpoint) {
     if (input.width == size.w && input.height == size.h) { return input; }
-    const Coefficients horizontal = coefficients(input.width, size.w);
+
     const Coefficients vertical   = coefficients(input.height, size.h);
-    std::vector<std::uint8_t> temp(static_cast<std::size_t>(input.height) * size.w * 3);
-    for (int y = 0; y < input.height; ++y) {
-        if (y % 16 == 0 && checkpoint) { checkpoint(); }
-        for (int x = 0; x < size.w; ++x) {
-            const int first        = horizontal.offsets[static_cast<std::size_t>(x)];
-            const int last         = horizontal.offsets[static_cast<std::size_t>(x + 1)];
-            const int source_begin = horizontal.starts[static_cast<std::size_t>(x)];
-            std::array<float, 3> value{};
-            const std::uint8_t* source =
-                input.rgb.data() + (static_cast<std::size_t>(y) * input.width + source_begin) * 3;
-            for (int i = first; i < last; ++i, source += 3) {
-                const float weight = horizontal.weights[static_cast<std::size_t>(i)];
-                value[0] += weight * source[0];
-                value[1] += weight * source[1];
-                value[2] += weight * source[2];
+    std::vector<std::uint8_t> temp;
+    const auto* pixels = input.rgb.data();
+    if (input.width != size.w) {
+        const Coefficients horizontal = coefficients(input.width, size.w);
+        temp.resize(static_cast<std::size_t>(input.height) * size.w * 3);
+        resize_rows(input.height, size.w, checkpoint, [&](int y) {
+            for (int x = 0; x < size.w; ++x) {
+                const int first        = horizontal.offsets[static_cast<std::size_t>(x)];
+                const int last         = horizontal.offsets[static_cast<std::size_t>(x + 1)];
+                const int source_begin = horizontal.starts[static_cast<std::size_t>(x)];
+                std::array<float, 3> value{};
+                const std::uint8_t* source =
+                    input.rgb.data() + (static_cast<std::size_t>(y) * input.width + source_begin) * 3;
+                for (int i = first; i < last; ++i, source += 3) {
+                    const float weight = horizontal.weights[static_cast<std::size_t>(i)];
+                    value[0] += weight * source[0];
+                    value[1] += weight * source[1];
+                    value[2] += weight * source[2];
+                }
+                std::uint8_t* destination =
+                    temp.data() + (static_cast<std::size_t>(y) * size.w + x) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    destination[c] =
+                        static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255));
+                }
             }
-            std::uint8_t* destination =
-                temp.data() + (static_cast<std::size_t>(y) * size.w + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                destination[c] =
-                    static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255));
-            }
-        }
+        });
+        pixels = temp.data();
     }
 
     Image out;
     out.width  = size.w;
     out.height = size.h;
     out.rgb.resize(static_cast<std::size_t>(size.h) * size.w * 3);
-    for (int y = 0; y < size.h; ++y) {
-        if (y % 16 == 0 && checkpoint) { checkpoint(); }
+    resize_rows(size.h, size.w, checkpoint, [&](int y) {
         const int first        = vertical.offsets[static_cast<std::size_t>(y)];
         const int last         = vertical.offsets[static_cast<std::size_t>(y + 1)];
         const int source_begin = vertical.starts[static_cast<std::size_t>(y)];
-        for (int x = 0; x < size.w; ++x) {
-            std::array<float, 3> value{};
-            const std::uint8_t* source =
-                temp.data() + (static_cast<std::size_t>(source_begin) * size.w + x) * 3;
-            for (int i = first; i < last; ++i, source += static_cast<std::size_t>(size.w) * 3) {
-                const float weight = vertical.weights[static_cast<std::size_t>(i)];
-                value[0] += weight * source[0];
-                value[1] += weight * source[1];
-                value[2] += weight * source[2];
-            }
-            std::uint8_t* destination =
-                out.rgb.data() + (static_cast<std::size_t>(y) * size.w + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                destination[c] =
-                    static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255));
-            }
+        // RGB channels share the same vertical filter. Accumulate contiguous
+        // strips so the compiler can vectorize without reassociating taps.
+        constexpr int strip = 96;
+        const int stride = size.w * 3;
+        // A vertically constant strip rounds back to its source bytes:
+        // for at most eight normalized cubic taps, even the worst-case
+        // FP32 accumulation error stays much smaller than half a pixel.
+        const auto* line=pixels+static_cast<std::size_t>(source_begin)*stride;
+        if(last>first && last-first<=8 &&
+           std::memcmp(line,line+stride,static_cast<std::size_t>(last-first-1)*stride)==0){
+            std::memcpy(out.rgb.data()+static_cast<std::size_t>(y)*stride,line,stride);
+            return;
         }
-    }
+        for (int x = 0; x < stride; x += strip) {
+            const int length = std::min(strip, stride - x);
+            float values[strip]{};
+            for (int i = first; i < last; ++i) {
+                const auto* source = pixels + static_cast<std::size_t>(source_begin+i-first)*stride + x;
+                const float weight = vertical.weights[i];
+                for (int c = 0; c < length; ++c) values[c] += weight * source[c];
+            }
+            auto* destination = out.rgb.data() + static_cast<std::size_t>(y)*stride + x;
+            for (int c = 0; c < length; ++c)
+                destination[c] = static_cast<std::uint8_t>(std::clamp(round_pixel(values[c]), 0, 255));
+        }
+    });
     return out;
 }
 
@@ -229,19 +275,17 @@ void write_vision_patch_pair(const Image& first,const Image& second,std::span<st
     const auto expected=static_cast<std::size_t>(height)*width*kVisionPatchFeatures;
     if (output.size()!=expected) { throw std::invalid_argument("invalid vision patch pair extent"); }
     const std::array<const Image*, kVisionTemporal> frames{&first,&second};
-    std::size_t cursor=0;
-    for (int block_y=0;block_y<height/kVisionMerge;++block_y) {
-        if (checkpoint) { checkpoint(); }
+    resize_rows(height,first.width*kVisionPatch,checkpoint,[&](int grid_y){
+        const int block_y=grid_y/kVisionMerge;
+        const int merge_y=grid_y%kVisionMerge;
         for (int block_x=0;block_x<width/kVisionMerge;++block_x) {
-            for (int merge_y=0;merge_y<kVisionMerge;++merge_y) {
-                for (int merge_x=0;merge_x<kVisionMerge;++merge_x) {
-                    write_patch(frames,block_y*kVisionMerge+merge_y,block_x*kVisionMerge+merge_x,
-                                output.data()+cursor);
-                    cursor+=kVisionPatchFeatures;
-                }
+            const std::size_t base=static_cast<std::size_t>(block_y*width+block_x*kVisionMerge+merge_y)*kVisionMerge;
+            for (int merge_x=0;merge_x<kVisionMerge;++merge_x) {
+                write_patch(frames,grid_y,block_x*kVisionMerge+merge_x,
+                            output.data()+(base+merge_x)*kVisionPatchFeatures);
             }
         }
-    }
+    });
 }
 
 } // namespace ninfer::media::decode

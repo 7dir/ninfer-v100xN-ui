@@ -212,11 +212,11 @@ private:
 } // namespace
 
 namespace {
-VisionBindings bind_vision(Binding& binding,VisionDevice device) {
+VisionBindings bind_vision(Binding& binding,VisionDevice device,bool parallel) {
     using V = VisionConfig;
     const auto tensor = [&](const std::string& name, std::initializer_list<std::uint64_t> shape) {
         return binding.tensor(native("model.visual." + name), NumericFormat::BF16,
-                              shape, device==VisionDevice::Cpu?TensorPlacement::Host:TensorPlacement::PrimaryDevice);
+                              shape, device==VisionDevice::Cpu?TensorPlacement::Host:parallel?TensorPlacement::Device:TensorPlacement::PrimaryDevice);
     };
     VisionBindings out;
     out.patch_embedding = tensor("patch_embed.proj.weight",
@@ -350,7 +350,7 @@ LoadPlan bind_model(artifact::Binder& binder,bool mtp,ProjectionStorage storage,
         if(binder.has_tensor("experimental/moe-controls/draft"))
             bind.tensor("experimental/moe-controls/draft",NumericFormat::FP16,{4,65,128,8,16},TensorPlacement::ValidateOnly);
     }
-    if(vision){model.vision_on_host=vision_device==VisionDevice::Cpu;model.vision=bind_vision(bind,vision_device);}
+    if(vision){model.parallel_vision=vision_device==VisionDevice::GpuTP4;model.vision_on_host=vision_device==VisionDevice::Cpu;model.vision=bind_vision(bind,vision_device,vision_device==VisionDevice::GpuTP4);}
     else binder.validate_unconsumed_matching("native/model/visual/");
     if(dflash){
         auto& weights=model.dflash.emplace();

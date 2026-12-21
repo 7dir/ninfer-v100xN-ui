@@ -14,6 +14,7 @@ struct RequestPlan {
 // Lane selection refines the reusable prefix and remaining service quanta.
 using RequestBasePlan=RequestPlan;
 
+bool requests_mtp_batch(const EngineOptions& options)noexcept;
 bool requests_short_verifier_overlap(const EngineOptions& options,int ranks)noexcept;
 
 class Program {
@@ -25,6 +26,7 @@ public:
     Program(const Program&)=delete;
     Program& operator=(const Program&)=delete;
     static std::size_t sampling_reservation_bytes();
+    LiveDecision advance_live(PreparedPrompt, const Frontend&,std::uint32_t,const std::function<bool()>&);
     double prepare_media(PreparedPrompt&,const PreparationControl&)const;
     RequestBasePlan plan_request_base(const PreparedPrompt& prompt,const runtime::ResolvedExecutionOptions& options);
     RequestPlan plan_request_for_lane(std::uint32_t lane,const PreparedPrompt&,const RequestBasePlan& base);
@@ -55,6 +57,8 @@ public:
     std::uint64_t peer_egress_check_mismatches()const noexcept{return 0;}
 private:
     class Impl;
+    class LiveVision;
+    std::unique_ptr<LiveVision> live_;
     std::vector<std::unique_ptr<Impl>> lanes_;
     static constexpr std::uint32_t stride=8;
     std::array<TokenId,kMaximumConcurrency*stride> tokens_{};

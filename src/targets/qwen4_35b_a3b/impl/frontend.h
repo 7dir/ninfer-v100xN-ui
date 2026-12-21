@@ -18,8 +18,12 @@ struct VisionItem {
     MediaKind kind=MediaKind::Image;
     std::array<int,3> grid{};
     // BF16 [T * H * W, 1536]. Spatial patch rows are in merger order.
-    std::vector<std::uint16_t> patches;
+    std::shared_ptr<const std::vector<std::uint16_t>> storage;
+    std::span<const std::uint16_t> patches;
     std::vector<PromptTokenSpan> token_spans;
+    // Empty selects the full tower output. Otherwise indices refer to the
+    // original merged grid and remain in raster order.
+    std::vector<int> selected_rows;
     std::array<std::uint8_t,32> content_digest{};
     // CPU encoding runs before GPU admission; this item owns its BF16 embeddings.
     std::vector<std::uint16_t> host_embeddings;
@@ -43,6 +47,7 @@ public:
     PromptPreparationStats preparation;
     bool starts_in_reasoning=false;
     bool reusable_prefix=true;
+    bool visual_preread=false;
 };
 using PublishedOutput=std::vector<OutputDelta>;
 class OutputSession {
@@ -64,23 +69,27 @@ private:
     class Impl;
     std::unique_ptr<Impl> impl_;
 };
+struct PatchCache;
 class Frontend {
 public:
     Frontend(std::string_view ranks,std::string_view config,std::string_view generation,
              std::uint32_t vision_max_tokens=0,
-             std::uint32_t vision_max_item_tokens=kMaximumVisionTokenBudget);
+             std::uint32_t vision_max_item_tokens=kMaximumVisionTokenBudget,std::size_t cache_bytes=kDefaultMediaCacheBytes,bool screen=false);
+    std::string live_text(std::span<const TokenId>)const;
     PreparedPrompt prepare(PromptInput input,const PreparationControl& control={})const;
     PreparedPrompt prepare_tokens(std::vector<TokenId> ids,bool allow_prefix_identity=true)const;
     std::uint32_t count_tokens(PromptInput input,const PreparationControl& control={})const;
     PromptCapabilities prompt_capabilities()const noexcept;
-    MediaCacheSummary media_cache_summary()const noexcept{return {};}
+    MediaCacheSummary media_cache_summary()const noexcept;
     OutputSession make_output_session(const PreparedPrompt& prompt,const StopPolicy& stop,
                                      const OutputOptions& output={},std::optional<std::uint32_t> thinking_budget={})const;
     const StopPolicy& default_stop_policy()const noexcept{return defaults_;}
 private:
     std::shared_ptr<const text::TiktokenBpe> tokenizer_;
     StopPolicy defaults_;
+    std::shared_ptr<PatchCache> cache_;
     std::uint32_t vision_max_tokens_;
     std::uint32_t vision_max_item_tokens_;
+    bool screen_;
 };
 } // namespace ninfer::targets::qwen4_35b_a3b

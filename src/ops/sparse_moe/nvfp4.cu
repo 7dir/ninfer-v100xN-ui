@@ -664,7 +664,7 @@ std::size_t sparse_moe_nvfp4_workspace_bytes(int tokens,int intermediate,bool fp
         // The public query covers both A16 dtypes and both weight families.
         // Only original NVFP4 I128/FP16 verifier rows use the compact route;
         // retain the larger existing envelope for the other admitted callers.
-        if(intermediate==128 && tokens==64){
+        if(intermediate==128 && tokens>8 && tokens<=64){
             WorkspaceLayoutBuilder batch;
             (void)allocate_fast_moe(batch,tokens,intermediate,true,false,false,false,true);
             return std::max(fast.peak_bytes(1),batch.peak_bytes(1));
@@ -780,9 +780,9 @@ void sparse_moe_impl(const Tensor& x,const Bf16SparseMoeWeights& w,Tensor& desti
     if(fp16_compute && x.dtype==DType::FP16 && tokens==1 && width==128 &&
        (reinterpret_cast<std::uintptr_t>(x.data)&15U))
         throw std::invalid_argument("native draft fast MoE expects 16-byte aligned FP16 input");
-    if(packed_down && (!fp16_compute || x.dtype!=DType::FP16 || tokens!=1 || (width!=128 && width!=256) ||
+    if(packed_down && (!fp16_compute || x.dtype!=DType::FP16 || (tokens!=1 && !(width==128 && tokens==8)) || (width!=128 && width!=256) ||
                        (reinterpret_cast<std::uintptr_t>(w.down.data)&15U)))
-        throw std::invalid_argument("packed native draft W2 requires aligned FP16 one-token I128/I256 fast MoE");
+        throw std::invalid_argument("packed native draft W2 requires aligned FP16 T1 I128/I256 or T8 I128 fast MoE");
     if(tokens<=0 || (width!=128 && width!=256 && width!=512) ||
         !(x.dtype==DType::BF16 || (fp16_compute && x.dtype==DType::FP16)) ||
         !tensor(x,x.dtype,2048,tokens) || !tensor(destination,x.dtype,2048,tokens) ||

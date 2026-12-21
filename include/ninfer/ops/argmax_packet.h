@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/tensor.h"
+#include <array>
 #include <span>
 
 namespace ninfer::ops {
@@ -66,7 +67,18 @@ struct ProposalRerankShard {
     Tensor history, frequency, frontier, query, valid_rows, local_map;
 };
 
-void fused_rerank_proposal_tp4(std::span<const Tensor> logits, const Tensor& mapped,
+// Eight independent TP4 proposals share a launch. Each owns disjoint
+// output, mailbox, epoch, publication and writable logits storage.
+struct ProposalLane {
+    std::array<Tensor,4> logits,output,mailboxes,epochs;
+    std::array<ProposalRerankShard,4> rerank;
+    Tensor mapped;
+    Mtp4WidthPublication publication{};
+};
+void fused_rerank_proposal_batch(const std::array<ProposalLane,8>& lanes,float strength,
+    float margin_threshold,const ExecutionContext& execution,const PeerEvents& qualified);
+
+void fused_rerank_proposal(std::span<const Tensor> logits, const Tensor& mapped,
     std::span<const ProposalRerankShard> rerank, float strength,
     std::span<const Tensor> output, std::span<const Tensor> mailboxes,
     std::span<const Tensor> epochs, float margin_threshold, Mtp4WidthPublication publication,

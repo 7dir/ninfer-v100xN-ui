@@ -1,12 +1,12 @@
-# ninfer-v100xN
+<p align="center"><img src="tools/v100/web/firefly.svg" width="96" height="96" alt="Firefly · 萤火虫"></p>
+<h1 align="center">fly</h1>
+<p align="center"><strong>A very fast LLM inference engine for multiple V100 GPUs. Very, very fast.</strong></p>
 
 [中文](README.zh-CN.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [Detailed measurements](docs/performance.md) · [HTTP API](docs/serving.md)
 
-## Latest · [v0.4.1](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.1) · Qwen4 prefix tree and image cache
+## Latest · [v0.4.2](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.2) · fly, Qwen4 MTP 1208 and dual V100 support
 
-Return to an earlier conversation after another request and reuse its saved prompt checkpoints.
-WebUI, GUI and TUI highlight [three TP4 presets](docs/qwen4-release.md) with history enabled.
-Choose **MTP4 (1M)** for long context, **DF2-7 (256K)** for code or **Adaptive (256K)** for reasoning followed by code.
+[Choose a 35B preset](docs/qwen4-release.md) for two or four V100s. On **2 × 16 GB**, the default keeps a **1M logical context** with a **280K GPU resident budget** and a **1M host KV archive**. Retrieval after eviction is approximate. TP4 and 2 × 32 GB use complete GPU KV. The WebUI separates host memory, GPU residency and prefix history.
 
 ## Sponsors and thanks
 
@@ -15,13 +15,21 @@ Choose **MTP4 (1M)** for long context, **DF2-7 (256K)** for code or **Adaptive (
 
 [Buy me a coffee on Afdian](https://afdian.com/a/tuxjhtd) to support further development.
 
+### Current build · Qwen4 MTP 1208
+
+[Download BF16 FC32](https://huggingface.co/tuxjhtd/Qwen4-35B-A3B-NVFP4-NInfer/resolve/main/model-bf16-fc32-index-mtp1208.ninfer) · [WebUI installer](docs/gui.md#webui) · [144 measurements](docs/assets/fly/matrix.csv)
+
+![fly MTP4 decode throughput](docs/assets/fly/fly-mtp4.svg)
+
+The TP2 85K XHigh answer passed 258 independent checks but failed two of its own 15 tests. The separate fixed code prompt reached 451.33 tok/s on TP2. [Settings and quality limits](docs/qwen4-release.md).
+
 ## v0.4.0 · Qwen4 DFlash2, adaptive inference and TP4 concurrency
 
 On four NVLink V100-SXM2 16 GB GPUs, Qwen4-35B-A3B delivers **607.7 / 545.3 tok/s
 with native MTP4** and **733.5 / 581.8 with DF2-7** on 2K / 85K code prompts.
 Same-host 1Cat 1.6.1 DF2-7 measures 604.1 / 516.7. Each cell uses one warmed
-greedy request with thinking off. NInfer MTP4 reserves 1M tokens, other profiles
-256K. NInfer uses INT8-G64 KV and 1Cat uses FP16 KV.
+greedy request with thinking off. fly MTP4 reserves 1M tokens, other profiles
+256K. fly uses INT8-G64 KV and 1Cat uses FP16 KV.
 
 Native MTP4 scored **19/20** on the GPQA subset. Real DSH reached **69,353**
 input tokens with all 48 tool calls matched. One explanation confused a file
@@ -111,19 +119,19 @@ GPUs at a 300 W limit per card. Both engines use the same input IDs and sampling
 
 | Backend | 2K decode (tok/s) | 85K decode (tok/s) |
 |---|---:|---:|
-| NInfer TP2 MTP3 | 132.78 | 99.19 |
-| NInfer TP2 MTP4 | 147.52 | 117.12 |
-| NInfer TP2 DFlash2 / 7 | 113.63 | 87.74 |
-| NInfer TP4 MTP3 | 193.11 | 142.48 |
-| NInfer TP4 MTP4 | 220.24 | 193.89 |
-| NInfer TP4 DFlash2 / 7 | **252.66** | **219.34** |
-| NInfer TP4 DSpine / 15 (experimental) | 94.00 | 78.40 |
+| fly TP2 MTP3 | 132.78 | 99.19 |
+| fly TP2 MTP4 | 147.52 | 117.12 |
+| fly TP2 DFlash2 / 7 | 113.63 | 87.74 |
+| fly TP4 MTP3 | 193.11 | 142.48 |
+| fly TP4 MTP4 | 220.24 | 193.89 |
+| fly TP4 DFlash2 / 7 | **252.66** | **219.34** |
+| fly TP4 DSpine / 15 (experimental) | 94.00 | 78.40 |
 | 1Cat 1.5.4 TP4 MTP3 | 183.35 | 152.09 |
 | 1Cat 1.5.4 TP4 MTP4 | 167.34 | 158.23 |
 | 1Cat 1.5.4 TP4 DFlash2 / 7 | 233.87 | 167.35 |
 
 All runs reached the 4096-token generation cap during reasoning. For DFlash2 with
-seven drafts, NInfer measured 8.0% higher decode throughput at 2K and 31.1% at 85K
+seven drafts, fly measured 8.0% higher decode throughput at 2K and 31.1% at 85K
 on this workload. The engines use different KV formats and verifier arithmetic.
 [Acceptance and method](docs/performance.md#tp2-and-tp4-xhigh-coding-decode).
 
@@ -160,11 +168,11 @@ simultaneous decode streams. C8 reaches **317.8 / 200.3 / 198.2 tok/s** for TP4 
 TP2 NVLink and local PCIe TP2, respectively, with mean actual batches of about **1.23**.
 The same-host control is now **1Cat 1.5.2 / QUASAR NVFP4 / MTP4**, with all eight
 2K/85K × C1/C2/C4/C8 cases measured. It uses FP16 activations / E4M3 KV; its HTTP
-token-ID windows are reported separately from NInfer's BF16 / INT8-G64 executor timing.
+token-ID windows are reported separately from fly's BF16 / INT8-G64 executor timing.
 These are speed references with different numerical profiles, not equal-quality comparisons.
-For 2K/C8, the common decode windows measure **1160.9 tok/s** for NInfer TP4's sampled
+For 2K/C8, the common decode windows measure **1160.9 tok/s** for fly TP4's sampled
 executor window and **549.96 / 552.96 tok/s** for 1Cat's two SSE waves (mean **551.46**).
-Whole-wave output rates are **444.6** for NInfer and **169.02 / 170.49 tok/s** for 1Cat.
+Whole-wave output rates are **444.6** for fly and **169.02 / 170.49 tok/s** for 1Cat.
 At 85K/C8 neither engine has a common decode window across all submitted requests.
 With a 128-token per-request prefill cap, 1Cat measures **92.17 tok/s over the union of
 active decode lifetimes**, not eight simultaneously decoding; the whole wave takes **322.04 s**.
@@ -300,13 +308,13 @@ sampling and maximum-three/minimum-zero drafts, before PCIe P2P was enabled:
 
 | Historical Q4_K_M engine | Decode tok/s | Prefill |
 |---|---:|---:|
-| NInfer, staging route, two runs | 50.68 ± 0.04 | 1251.44 tok/s |
+| fly, staging route, two runs | 50.68 ± 0.04 | 1251.44 tok/s |
 | LM Studio llama.cpp CUDA 2.33.0, one run | 35.4977 | 185.374 s |
 
 This is historical context, **not a QUASAR speed ratio**: artifacts, output trajectories,
 transport and repetition counts differ from the current results.
-The NInfer windows have 128 timed tokens; the LM diagnostic has 512.
-The earlier 512-input-token capacity sweep measured about 60 tok/s NInfer versus 62.5–62.8
+The fly windows have 128 timed tokens; the LM diagnostic has 512.
+The earlier 512-input-token capacity sweep measured about 60 tok/s fly versus 62.5–62.8
 tok/s LM Studio. [Full tables and comparison conditions](docs/llama-comparison.md).
 
 ## Build and launch

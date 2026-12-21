@@ -361,11 +361,11 @@ int short_score_case(int tokens, int groups, int first, bool dense, int heads=4)
     Tensor control(expected.data(), DType::FP16, {256, heads, tokens});
     Tensor output(actual.data(), DType::FP16, {256, heads, tokens});
     constexpr auto partials=ops::ShortDensePartials::NumeratorFp32;
-    const bool batch_dense=test_dense && heads==4 && tokens==8;
-    GuardedDeviceBuffer packed_dense(batch_dense?8*q.bytes():16);
+    const bool batch_dense=test_dense && heads==4 && (tokens==5 || tokens==8);
+    GuardedDeviceBuffer packed_dense(batch_dense?16*q.bytes():16);
     const auto bytes = std::max(ops::gqa_attention_selected_workspace_bytes(heads, tokens),
         ops::gqa_attention_short_dense_head_local_workspace_bytes(partials));
-    const auto capacity=batch_dense?std::max<std::size_t>(bytes,8*ops::gqa_attention_short_dense_head_local_workspace_bytes(partials)):bytes;
+    const auto capacity=batch_dense?std::max<std::size_t>({bytes,ops::gqa_attention_selected_workspace_bytes(4,64),8*ops::gqa_attention_short_dense_head_local_workspace_bytes(partials)}):bytes;
     GuardedDeviceBuffer scratch(capacity);
     WorkspaceArena workspace(DeviceSpan{scratch.data(), capacity});
     cudaStream_t stream;
@@ -402,9 +402,12 @@ int short_score_case(int tokens, int groups, int first, bool dense, int heads=4)
             std::array<ops::ShortDenseLane,8> lanes;
             for(int lane=0;lane<8;++lane){
                 auto* dst=static_cast<std::byte*>(packed_dense.data())+lane*q.bytes();
-                lanes[lane]={q,pos,dense_image,gate,Tensor(dst,DType::FP16,{256,4,8})};
+                lanes[lane]={q,pos,dense_image,gate,Tensor(dst,DType::FP16,{256,4,tokens})};
             }
-            ops::gqa_attention_dense_batch(lanes,workspace,stream);
+            if(tokens==8)ops::gqa_attention_dense_batch(lanes,workspace,stream);
+            for(auto& lane:lanes)
+                lane.output.data=static_cast<std::byte*>(lane.output.data)+8*q.bytes();
+            ops::gqa_attention_short_dense_batch(lanes,workspace,stream);
         }
     }
     cuda_check(cudaStreamEndCapture(stream, &graph), "short QSA capture end");
@@ -477,10 +480,15 @@ int short_score_case(int tokens, int groups, int first, bool dense, int heads=4)
                 from_device_a16(dense_output.data,query.size(),true),complete,kAttentionInt8Criterion);
             const auto head_local_words=from_device<std::uint16_t>(head_local_output.data,query.size());
             if(batch_dense){
-                for(int lane=0;lane<8;++lane)
+                if(tokens==8)for(int lane=0;lane<8;++lane)
                     failures+=verify_exact("packed dense vs isolated Graph",
                         from_device<std::uint16_t>(static_cast<std::byte*>(packed_dense.data())+lane*q.bytes(),
                                                   query.size()),head_local_words);
+                const auto page_words=from_device<std::uint16_t>(dense_output.data,query.size());
+                for(int lane=0;lane<8;++lane)
+                    failures+=verify_exact("packed dense Page4 vs isolated Graph",
+                        from_device<std::uint16_t>(static_cast<std::byte*>(packed_dense.data())+(8+lane)*q.bytes(),
+                                                  query.size()),page_words);
                 failures+=packed_dense.verify_guards("packed dense output");
             }
             failures+=verify_reduction("head-local dense attention gated FP64",
@@ -605,25 +613,25 @@ int short_batch_case(){
     return failures+scratch.verify_guards("batch scratch")+result.verify_guards("batch output");
 }
 
-int long_head_verifier8_case(int tokens,int first,ops::LongHeadLocalProfile profile=ops::LongHeadLocalProfile::Shared40){
+int long_head_verifier8_case(int tokens,int first,ops::LongHeadLocalProfile profile=ops::LongHeadLocalProfile::Shared40,int heads=4){
     std::cout<<"long-head-case T="<<tokens<<" first="<<first<<std::endl;
-    Geometry geometry{"long-head DF2",4,1};
-    const bool mtp_union=profile==ops::LongHeadLocalProfile::MtpQueryUnion40;
+    Geometry geometry{"long-head",heads,1};
+    const bool mtp_union=profile==ops::LongHeadLocalProfile::MtpQueryUnion40 || profile==ops::LongHeadLocalProfile::MtpQueryUnion20;
     auto host=make_cache(geometry,DType::I8,first+tokens+4,841);
     DeviceCache device(host,MappingPattern::Fragmented);
     const int groups=(first+tokens+4)/4;
-    std::vector<float> query(256*4*tokens),scores(groups*tokens),gate(query.size());
+    std::vector<float> query(256*heads*tokens),scores(groups*tokens),gate(query.size());
     fill_uniform(gate,917,-3,3);round_to_a16(gate,true);
     fill_uniform(query,377,-1,1);round_to_a16(query,true);
     const int selection_width=mtp_union?2048+tokens+3:2051;
     std::vector<int> positions(tokens),selection(selection_width*tokens,-1);
     auto dq=to_device_a16(query,true),dp=to_device(positions),ds=to_device(scores);
-    auto dg=to_device_a16(gate,true);Tensor gating(dg.p,DType::FP16,{256,4,tokens});
+    auto dg=to_device_a16(gate,true);Tensor gating(dg.p,DType::FP16,{256,heads,tokens});
     auto retained=to_device(std::vector<int>(513));Tensor saved(retained.p,DType::I32,{513});
-    Tensor q(dq.p,DType::FP16,{256,4,tokens}),pos(dp.p,DType::I32,{tokens}),score(ds.p,DType::FP32,{groups,tokens});
+    Tensor q(dq.p,DType::FP16,{256,heads,tokens}),pos(dp.p,DType::I32,{tokens}),score(ds.p,DType::FP32,{groups,tokens});
     const auto capacity=ops::gqa_attention_long_head_local_workspace_bytes(groups*tokens,tokens,profile);
     GuardedDeviceBuffer scratch(capacity),result(query.size()*2);
-    WorkspaceArena work(DeviceSpan{scratch.data(),capacity});Tensor output(result.data(),DType::FP16,{256,4,tokens});
+    WorkspaceArena work(DeviceSpan{scratch.data(),capacity});Tensor output(result.data(),DType::FP16,{256,heads,tokens});
     cudaStream_t stream;cudaGraph_t graph;cudaGraphExec_t exec;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
     CUDA_CHECK(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
@@ -682,10 +690,10 @@ int long_head_verifier8_case(int tokens,int first,ops::LongHeadLocalProfile prof
             // independently of the floating-point oracle above.
             GuardedDeviceBuffer serial(query.size()*2);
             for(int t=0;t<tokens;++t){
-                Tensor one_q(static_cast<std::uint16_t*>(q.data)+1024*t,DType::FP16,{256,4,1});
+                Tensor one_q(static_cast<std::uint16_t*>(q.data)+256*heads*t,DType::FP16,{256,heads,1});
                 Tensor one_pos(static_cast<int*>(pos.data)+t,DType::I32,{1});
                 Tensor one_score(static_cast<float*>(score.data)+groups*t,DType::FP32,{groups,1});
-                Tensor one_out(static_cast<std::uint16_t*>(serial.data())+1024*t,DType::FP16,{256,4,1});
+                Tensor one_out(static_cast<std::uint16_t*>(serial.data())+256*heads*t,DType::FP16,{256,heads,1});
                 ops::gqa_attention_long_head_local(one_q,one_pos,one_score,.0625F,device.view(),work,
                     one_out,stream,ops::LongHeadLocalSelection::Fresh,{},profile);
             }
@@ -704,6 +712,7 @@ int long_head_verifier8_case(int tokens,int first,ops::LongHeadLocalProfile prof
 
 int short_score_verifier8_cases(){
     int failures=0;
+    failures+=short_score_case(5,512,2042,true);
     // Every first-query residue exercises the one/two Page4 query groups.
     // Each fixture replays with zeros, positive ties and a shifted causal tail
     // against fragmented physical pages, the exact original selected route,
@@ -726,6 +735,8 @@ int main(int argc,char** argv){
         int failures=0;
         for(int tokens=1;tokens<=8;++tokens)for(int position:{32769,85000})
             failures+=long_head_verifier8_case(tokens,position,ops::LongHeadLocalProfile::MtpQueryUnion40);
+        for(int tokens:{1,3,4,5})for(int position:{32769,85000})
+            failures+=long_head_verifier8_case(tokens,position,ops::LongHeadLocalProfile::MtpQueryUnion20,8);
         std::cout<<(failures?"FAIL":"PASS")<<" MTP query-union T1..8 FP64/ties/causality/fragmented/changed-input Graph/guards\n";
         return failures?1:0;
     }
@@ -734,6 +745,8 @@ int main(int argc,char** argv){
         int failures=0;
         for(int tokens=1;tokens<=8;++tokens)for(int position:{32769,85000})
             failures+=long_head_verifier8_case(tokens,position,ops::LongHeadLocalProfile::PerQuery16);
+        for(int tokens:{1,4,5})for(int position:{32769,85000})
+            failures+=long_head_verifier8_case(tokens,position,ops::LongHeadLocalProfile::PerQuery16,8);
         failures+=long_head_verifier8_case(8,1048500,ops::LongHeadLocalProfile::PerQuery16);
         std::cout<<(failures?"FAIL":"PASS")<<" per-query16 T1..8 FP64/exact chronological rows/ties/causality/fragmented pages/changed-input Graph/guards\n";
         return failures?1:0;
@@ -748,7 +761,7 @@ int main(int argc,char** argv){
     if(argc==2 && std::string_view(argv[1])=="--short-scores-verifier8"){
         if(cuda_unavailable())return 77;
         const int failures=short_score_verifier8_cases()+short_batch_case();
-        std::cout<<(failures?"FAIL":"PASS")<<" T7/T8 short score attention exact Page4/FP64/all alignments/ties/tails/fragmented pages/changed-input Graph\n";
+        std::cout<<(failures?"FAIL":"PASS")<<" T5/T7/T8 short score attention exact Page4/FP64/all alignments/ties/tails/fragmented pages/changed-input Graph\n";
         return failures?1:0;
     }
 #endif

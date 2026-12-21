@@ -477,7 +477,7 @@ void positive_multihead_visible_scores(const Tensor& query,const Tensor& keys,co
     throw std::invalid_argument("long QSA needs an SM70 build");
 #endif
 }
-std::size_t causal_group_topk_workspace_bytes(int groups, int tokens) {
+std::size_t causal_group_topk_workspace_bytes(int groups, int tokens, bool host_estimate) {
     if (groups <= 0 || groups > 262144 || tokens <= 0) {
         throw std::invalid_argument("causal_group_topk requires 1..262144 groups and positive T");
     }
@@ -485,7 +485,11 @@ std::size_t causal_group_topk_workspace_bytes(int groups, int tokens) {
     WorkspaceLayoutBuilder layout;
     for (int i = 0; i < 4; ++i) (void)layout.alloc_bytes(
         static_cast<std::size_t>(groups) * tokens * 4, 256);
-    (void)layout.alloc_bytes(sort_bytes(groups), 256);
+    // CUB queries device properties even with null scratch. For offline SM70
+    // estimates allow one extra pair buffer and 4 MiB for radix histograms.
+    // The execution arena always uses the device's actual CUB query.
+    const auto scratch = host_estimate ? 8ULL * groups + (4ULL << 20) : sort_bytes(groups);
+    (void)layout.alloc_bytes(scratch, 256);
     WorkspaceLayoutBuilder resident;
     DeviceSpan pivots, counts, histograms, candidates;
     allocate_resident_group_selection(resident, groups, tokens, pivots, counts, histograms, candidates);

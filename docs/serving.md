@@ -3,12 +3,22 @@
 Qwen4 additionally admits experimental TP2 Text/CPU Vision RAM-KV with one active None/native-MTP
 request. It uses the same RAM window, ratio and archive-budget options, with complete
 logical QSA keys and resident-only attention after eviction. Mapping is stable throughout
-a speculative round. Prefix reuse and GPU Vision are unavailable in this mode. This
+a speculative round. Text and CPU Vision support prefix reuse. GPU Vision is unavailable in this mode. This
 route's runtime and performance qualification is separate from the qualified TP4 600 profile.
+With TP2 and `--qwen4-hcx-w16`, use `--kv-capacity auto` without RAM-KV
+to limit context to the complete GPU window with 160 MiB of planned headroom.
+To allow eviction, use `--ram-kv-window auto --ram-kv-ratio 1`
+and omit `--kv-capacity` to maximize residency. After uploading weights, the engine
+sizes the window in 64-token pages against the smaller free-memory budget,
+allowing 160 MiB of planned headroom. The logical context stays unchanged.
+A numeric window fixes the cap. Explicit `--kv-capacity auto` uses the standard
+1024 MiB headroom instead.
 CPU Vision keeps the tower in host RAM and uses the same native multimodal QSA
 keys and committed queries for page ranking. Its logical context is not capped
-at the 27B dense Vision floor. The combined CPU Vision/RAM-KV implementation is
-awaiting real-model eager/Graph, eviction and image-quality qualification.
+at the 27B dense Vision floor. In an SM70 TP2 W8 FC32 MTP4 check with 16384 GPU tokens,
+two 22198-token prompts with different images both missed. Returning to the first
+image restored all 22198 tokens. The same prompt immediately hit again.
+This is a color and cache check, not a full-context quality evaluation.
 
 Optional native RAM-KV uses the same public Engine and HTTP protocols, not a llama.cpp backend.
 Add `--ram-kv-window auto --ram-kv-budget-bytes 32000000000` to a 27B SM70 TP2 Text/MTP
@@ -31,12 +41,12 @@ Server-start JSON records identify the resident window and maximum archive bytes
 history behavior and the advertised OpenAI/Anthropic request schemas are unchanged.
 
 `build/apps/ninfer-serve` loads one registered artifact and exposes OpenAI- and
-Anthropic-compatible HTTP endpoints over one resident NInfer Engine.
+Anthropic-compatible HTTP endpoints over one resident fly Engine.
 
 ## Model residency
 
 The GUI/TUI can release GPU residency while retaining one immutable copy of the original `.ninfer`
-container in host RAM. These NInfer control endpoints use the server's configured bearer or
+container in host RAM. These fly control endpoints use the server's configured bearer or
 `x-api-key` authentication; they do not change the OpenAI/Anthropic request formats:
 
 | Method | Path | Behavior |
@@ -44,6 +54,7 @@ container in host RAM. These NInfer control endpoints use the server's configure
 | GET | `/ninfer/model` | Return model state, retained bytes, progress and active request count |
 | POST | `/ninfer/model/offload` | Copy original container to RAM once, then destroy the GPU Engine |
 | POST | `/ninfer/model/load` | Reconstruct the same configured Engine directly from RAM |
+| POST | `/ninfer/model/defaults` | Launcher-only replacement of request defaults. Requires the process-specific launcher token and ordinary server authentication. In-flight requests keep their snapshot. |
 
 Example status: `{"state":"ram","retained_host_bytes":19782432752,"phase":"ready",`
 `"done":0,"total":0,"active_requests":0,"cache_preserved":false}`. The four states are `gpu`,
@@ -88,17 +99,17 @@ cache. Restart the server to change profiles. [Calibration and output effects](a
 ## Start the server
 
 The startup flag `--qwen4-short-dense-attention` opts into complete causal
-attention for eligible short Qwen4 TP4 or text TP2 W16 MTP4 queries with
+attention for eligible short Qwen4 TP4 or text TP2 W16 MTP3/4 queries with
 `--volta-fast-decode`. TP2 uses FP32 numerator partials and admits RAM-KV;
 its short resident floor contains the complete dense history.
 TP2 retains the native H8 kernel through position 2050 and uses head-local
-split attention thereafter; crossing verification blocks keep that partition.
+split attention thereafter unless the long MTP profile is active; crossing verification blocks keep that partition.
 Prompts up to 2051 tokens use it through position 2559. Native sparse QSA
 handles later positions and all positions of longer prompts. This profile can
 change outputs. [CLI and configuration](cli.md)
 
 `--qwen4-mtp4-draft-dense-attention` enables head-local attention for the
-native Qwen4 MTP4 drafter and its commit alignment within the short dense
+native Qwen4 MTP3/4 drafter and its commit alignment within the short dense
 profile. It reads the full causal history from the INT8 group-64 cache's FP16
 mirror. FP16 partials can change proposal scores and acceptance.
 
@@ -107,17 +118,17 @@ attention with FP32 partial numerators for short dense main-model queries.
 It is a startup option and can change logits, acceptance and output IDs.
 
 `--qwen4-mtp4-early-verify` additionally enables an experimental verifier
-schedule on the TP4 NVLink N8/K16 artifact with CUDA Graphs and the optimized
-native MTP4 head. Greedy requests with up to 2051 prompt tokens can omit the
+schedule on TP4 NVLink or TP2 W16 direct P2P N8/K16 artifacts with CUDA Graphs and the optimized
+native MTP3/4 head. Three-draft rounds keep ordinary target verification and the bonus token. MTP4 greedy requests with up to 2051 prompt tokens can omit the
 extra bonus token after evaluating all four drafts. In rounds that start before
 position 2560, repeated suffixes in the prompt and committed output can raise
 the scores of native proposals. The target verifies against the full vocabulary.
 Draft acceptance and output may change. [CLI and configuration](cli.md)
 
 `--qwen4-hcx-w16` enables the experimental W16 hyper-connection profile on
-its registered Qwen4 draft artifact with SM70 TP4 full-mesh NVLink,
-`--volta-fast-decode` and native MTP4. Initial prompts through 2051 tokens use
-W16 for prefill, target verification and draft throughout the request. This
+its registered Qwen4 draft artifact with SM70 TP4 full-mesh NVLink or TP2 text direct P2P,
+`--volta-fast-decode` and native MTP3/4. Initial prompts through 2051 tokens use
+W16 except for wide TP2 target prefill under the long MTP profile. This
 profile can change output and draft acceptance.
 [Artifact and conversion](qwen4-release.md#model-acquisition-and-conversion)
 
@@ -138,11 +149,23 @@ not itself establish 1M capacity or quality. [Measurements](qwen4-release.md)
 
 The default-off `--qwen4-mtp4-long-context` additionally admits the
 post-prefill W16 path on longer greedy prompts. It requires the draft dense
-attention and early-verifier startup options. Head-local sparse attention
-reuses selected groups at long occupied frontiers, with an exact target
-selection refresh every six eligible rounds and a causal tail at every
-query. The four native proposals still use full-vocabulary target
-verification. This changes attention arithmetic and selected groups and may
+attention and early-verifier startup options. SM70 TP2 text with the W8 FC32
+artifact supports direct PCIe P2P and NVLink. Native MTP3 and MTP4 retain full-vocabulary
+target verification. TP2 uses ordinary target hyper-connections for prefill
+blocks wider than the verifier and W16 for decode. The target keeps native
+H8 attention even in the short window. Only the drafter uses the dense mirror
+after position 2050 through 2559. The gate is applied exactly once when a
+short prompt grows beyond the 2048-group short-score envelope.
+
+For eligible long prompts from position 32768, TP2 shares a 20-split
+eight-head selection plan and refreshes the target every two eligible rounds.
+The draft refreshes during alignment. Reuse appends the intervening causal
+tail. This requires complete residency throughout the decode graph envelope.
+A RAM-KV ratio above one or an envelope exceeding the window uses the
+resident-page selector. Earlier eligible long queries use fresh per-query
+selection. Indexed TP4 uses a 40-split plan and a two-round target refresh,
+while the ordinary TP4 plan refreshes every six eligible rounds.
+This changes attention arithmetic and selected groups and may
 change the continuation. [CLI and configuration](cli.md)
 
 ```bash
@@ -373,7 +396,7 @@ both `system` and `developer` to system-class ChatML blocks at their original po
 move later instructions to the beginning of the conversation. A leading instruction keeps the
 artifact template's existing tool/reasoning-instruction composition.
 
-At startup, NInfer resolves prompt capabilities from the exact `frontend/chat_template.jinja`
+At startup, fly resolves prompt capabilities from the exact `frontend/chat_template.jinja`
 resource embedded in the loaded artifact. It does not infer them from the request's `model` field,
 the artifact identity, or a target profile. A recognized effort-capable template exposes `low`,
 `medium`, and `xhigh`; omitting effort uses that template's declared default. After any
@@ -451,7 +474,7 @@ OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs.
 For external image descriptions, start with
 `--vision-api-base-url http://127.0.0.1:4114/v1 --vision-api-model MODEL`. Add
 `--vision-api-key KEY` if the service requires a bearer token. The two Vision modes are
-mutually exclusive. NInfer sends each acquired image to the configured service's
+mutually exclusive. fly sends each acquired image to the configured service's
 `/chat/completions` endpoint and asks for a description, visible text, and normalized
 0–1000 bounding boxes where possible. The resulting descriptions enter the current
 conversation as text. This works with a text-only artifact and supports images in Chat
@@ -485,7 +508,7 @@ resource errors.
 
 ## OpenAI Responses Core
 
-NInfer implements the typed-Item and semantic-event core of the OpenAI
+fly implements the typed-Item and semantic-event core of the OpenAI
 [Responses API](https://developers.openai.com/api/reference/resources/responses/overview). All
 registered artifact identities use this same adapter and Engine route. It is intentionally not
 advertised as full parity with OpenAI-hosted tools, durable cloud storage, background jobs,
@@ -525,7 +548,7 @@ wire response contains typed `output` Items.
 
 ### Create request fields
 
-| Field | NInfer Responses Core contract |
+| Field | fly Responses Core contract |
 |---|---|
 | `model` | required non-empty string; must equal the artifact-derived public model ID or explicit `--model-id` override |
 | `input` | required string or non-empty typed Item array |
@@ -560,7 +583,7 @@ For example, use `"reasoning":{"effort":"high"}` in a Responses request. This is
 mapping to the checkpoint's template controls, not an OpenAI-equivalent reasoning token budget.
 The response echoes the requested effort and optional summary preference. DSH's Responses
 provider can send `prompt_cache_key`, `reasoning.summary:auto` and
-`include:["reasoning.encrypted_content"]` without a capability error. NInfer supplies raw Qwen
+`include:["reasoning.encrypted_content"]` without a capability error. fly supplies raw Qwen
 reasoning; it does not generate a separate summary or OpenAI encrypted state. Clients must replay
 the raw reasoning Item for stateless `store:false` continuations. Non-null incoming ciphertext and
 non-empty incoming summaries remain unsupported. `prompt_cache_key` neither partitions the local
@@ -577,7 +600,7 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `input_text` | message content part containing string `text` |
 | `output_text` | assistant-message replay part containing string `text` |
 | `input_image` | user-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires server Vision or an external captioner |
-| `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires server `--vision` |
+| `input_video` | fly extension with HTTP(S) or data-URI `video_url`; requires server `--vision` |
 | `reasoning` | raw replay Item with an empty `summary` and `reasoning_text` content parts |
 | `function_call` | completed assistant call with optional `id`, and required `call_id`, `name`, and JSON-object string `arguments` |
 | `function_call_output` | completed tool result with required `call_id`; `output` is a string or an ordered array of `input_text` / `input_image` / `input_video` blocks. Empty arrays are valid; files/audio remain unsupported |
@@ -613,17 +636,17 @@ Responses function definitions are flat rather than Chat Completions' nested `fu
 }
 ```
 
-NInfer renders these definitions in the Qwen prompt and parses model output into separate
+fly renders these definitions in the Qwen prompt and parses model output into separate
 `function_call` output Items. Each output has a protocol Item `id` (`fc_...`) and a distinct
 `call_id` (`call_...`). The client executes the function and sends a `function_call_output` Item in
-a later request. NInfer does not execute functions or enforce JSON Schema through constrained
+a later request. fly does not execute functions or enforce JSON Schema through constrained
 decoding, so `strict:true`, `tool_choice:required`, named tool choice, hosted tools, MCP tools, and
 custom free-form tools are rejected.
 
 ### Response object and usage
 
 A terminal wire response has `object: "response"`, one of `completed`, `incomplete`, or
-`cancelled` in `status`, and a typed `output` array. NInfer may emit:
+`cancelled` in `status`, and a typed `output` array. fly may emit:
 
 - a `reasoning` Item containing raw `reasoning_text` and an empty summary;
 - an assistant `message` containing an `output_text` part;
@@ -771,7 +794,7 @@ Anthropic's `model` field is treated as a response label and does not select the
 
 Messages usage reports `cache_read_input_tokens` for actual prefix-cache reuse and `input_tokens`
 for the remaining uncached input. Their sum is the complete templated input-token count.
-`cache_creation_input_tokens` is zero: NInfer does not expose a separate cache-creation accounting
+`cache_creation_input_tokens` is zero: fly does not expose a separate cache-creation accounting
 category. For SSE, `message_start.usage.input_tokens` is provisional (the prepared full input);
 the terminal `message_delta.usage` contains authoritative cumulative input, cache-read and output
 counts. Replace the initial counts with these final values rather than adding them.
@@ -1002,6 +1025,8 @@ pages cannot satisfy its complete entitlement; the Engine never admits it and la
 older request to recover capacity. Startup rejects a KV pool smaller than one sequence, too small to
 provide one page per configured lane, or larger than all configured lanes could use.
 
+Development builds accept `--vision` with Qwen4 TP4 DFlash2-7 and adaptive selection for one active request with full GPU KV. The artifact must include both the draft and visual tower weights.
+
 Qwen4 uses a [per-lane prefix tree](qwen4-release.md#prefix-tree-in-v041) for complete GPU KV, including DF2 and adaptive text. It saves prefill checkpoints only. The following turn and response checkpoint rules describe the 27B engine.
 
 Compatible resident prefixes are reused for both text and multimodal histories unless the server is
@@ -1081,7 +1106,7 @@ impose a 20-minute generation deadline. A tool-call response waits for the clien
 the tool and submit its result; the server does not continue an agent task by itself.
 
 Function tools are rendered into the model prompt and generated calls are parsed into protocol
-responses. NInfer does not execute tools and does not enforce client JSON Schema through constrained
+responses. fly does not execute tools and does not enforce client JSON Schema through constrained
 decoding.
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
@@ -1126,3 +1151,89 @@ GPU window up to `prefill_chunk + 8192 - draft_tokens` context tokens. Prompts b
 this limit return HTTP 400 with `context_length_exceeded`. The generation stops at the
 remaining context boundary. Text requests can use the full configured logical context
 with approximate history retrieval.
+
+### Experimental desktop visual choice
+
+`POST /v1/ninfer/visual-choice` accepts a non-streaming Responses request with an optional
+stored `previous_response_id`. Send the labeled image as `input_image`, a short
+selection instruction and `store: false`. The server classifies using one
+generated token. It returns `{"choice":"A"}` for a single uppercase A through D
+or `{"choice":"X"}` for an abstention or any other output. It creates no
+response record. The caller must validate the returned label against the
+current frame and recheck the target before acting.
+
+On Qwen4 with `NINFER_QWEN4_LIVE=1` and `--vision --vision-device gpu-tp4`,
+`NINFER_QWEN4_DELTA=1` opts into native resolution for 32-aligned images
+at least 64 pixels on each axis and a single-rank FP16 projection path
+for staged images below 96 merged tokens. This changes small-image processing
+across the server, including regular requests. Full-size images still use TP4.
+
+In the live Qwen4 profile, single-token media requests that extend the
+entire active cached prefix preserve that anchor. Their temporary suffix
+does not create a checkpoint or historical branch. Partial restores and
+multi-token requests retain normal prefix capture.
+
+Standalone visual choices omit `previous_response_id` and disable prefix reuse for
+that request. This can evict the active lane's retained history. On Qwen4 GPU TP4,
+the optional request header `X-NInfer-Compact-Screen: 1` on standalone choices,
+initial Responses requests and Responses input-token counts
+keeps the full vision grid in the encoder and passes nonuniform cells plus a
+sparse lattice of background cells to the language model. This can change outputs.
+The header defaults to off. Stored responses retain their screen setting for
+streaming and non-streaming requests. Continuations using `previous_response_id`
+inherit the stored setting even if a different header is sent, so that historical
+image positions and prefix matching remain consistent. Start a fresh response
+to change the setting. The server-wide screen profile still takes precedence.
+
+### Full-frame desktop preread
+
+`POST /v1/ninfer/visual-preread` uses a fresh non-streaming Responses body with
+one image, storage enabled, prefix reuse and GPU TP4 vision. It forces the full
+visual grid, even if the compact-screen header is present. The caller should
+request the single acknowledgement token `OK`. The response contains `id`,
+`token` and `input_tokens`. Use that ID as the next `previous_response_id`.
+A new unrelated preread replaces the active frontier without saving it as
+another historical branch. Previously archived branches retain their budget.
+Short TP4 prompts can use row-sharded residuals and causal attention over every
+visible group. Floating-point results may differ. The optional libwebp build
+dependency accelerates lossless RGB WebP ingestion.
+
+### Desk continuous vision
+
+The experimental Qwen4 TP4 GPU Vision profile with MTP4, single concurrency,
+prefix reuse and NINFER_QWEN4_LIVE=1 accepts one continuous Desk task.
+The session reserves the idle GPU lane until close. Ordinary generations
+are rejected while it owns the lane. A busy lane returns HTTP 409. Use two HTTP connections.
+The ordinary server authentication applies to both. The client generates
+a fresh random 32-character session ID for each task.
+
+* POST `/v1/ninfer/live` with JSON fields `session`, `model`, `system` and
+  `task`. Read chunked NDJSON events from the response. Wait for `ready`.
+  An occupied session returns HTTP 409. Idle streams emit `heartbeat`.
+* POST `/v1/ninfer/live/frame` with `X-Live-Session` and JSON fields `frame`
+  (strictly increasing positive integer), `image` (full WebP data URI),
+  `feedback` (confirmed operations and any pending operation) and `executing`
+  (boolean). HTTP 202 acknowledges ingress only. Old frames return 409,
+  unknown or closed sessions 410. Bodies are limited to 8 MiB.
+* An `action` event carries `frame`, `text`, `executing`, `tokens`, `cached`
+  and `stage_ms` (input preparation including staged vision). The `ready`
+  event reports `resident=true`. For an action, `cached` counts previously
+  committed target positions still resident, `appended` counts new prefill
+  positions and `tokens` gives their sum. `rounds` counts MTP decode rounds.
+  The server never dispatches input. The client must
+  reject stale results and check the previous operation's receipt and
+  current image before dispatch. An `error` event ends the task.
+* POST `{"close":true}` to the frame route with the same header to stop.
+  A session with no frame for 120 seconds expires.
+
+Frame ingress coalesces pending updates while the next image is prepared.
+For images up to 1024 merged tokens the tower can run on independent streams.
+The first frame initializes the target and MTP state. Later frames append
+the remaining assistant anchor, turn delimiters and the new user turn to
+the same GPU state with cumulative multi-axis positions. Only the current
+image needs embedding space. The context limit applies across all frames.
+At a committed decode boundary a newer observation can end the current
+proposal early. Its partial text remains in context but is never dispatched.
+Feedback specifies which suggestions were actually executed. Decoding is
+greedy with thinking disabled and up to 96 output tokens per observation.
+The session ends on capacity exhaustion, failure, timeout or explicit close.

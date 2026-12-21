@@ -150,7 +150,7 @@ public:
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
-            if (outstanding_ >= max_outstanding_) {
+            if (live_reserved_ || outstanding_ >= max_outstanding_) {
                 throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
             }
             ++outstanding_;
@@ -188,6 +188,28 @@ public:
         }
         queue_cv_.notify_one();
         return Submission(*this, std::move(request));
+    }
+
+    auto reserve_live(){
+        std::lock_guard lock(queue_mutex_);
+        if(stopping_ || failed_ || outstanding_ || live_reserved_ || max_concurrency_!=1)
+            throw std::runtime_error("live vision requires an idle single lane");
+        live_reserved_=true;
+        return std::shared_ptr<void>(this,[this](void*){
+            std::scoped_lock guard(execution_mutex_,queue_mutex_);
+            instance_.program->abort_lane(0);
+            live_reserved_=false;
+        });
+    }
+    PreparedPrompt stage_live(PromptInput input,const PreparationControl& control){
+        auto prompt=instance_.loaded->frontend.prepare(std::move(input),control);
+        instance_.program->prepare_media(prompt,control);
+        return prompt;
+    }
+    LiveDecision advance_live(PreparedPrompt prompt,std::uint32_t limit,const std::function<bool()>& newer){
+        std::lock_guard guard(execution_mutex_);
+        CUDA_CHECK(cudaSetDevice(device_));
+        return instance_.program->advance_live(std::move(prompt),instance_.loaded->frontend,limit,newer);
     }
 
     [[nodiscard]] MemorySummary memory_summary() const {
@@ -1331,6 +1353,7 @@ private:
     mutable std::mutex stats_mutex_;
     std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<Request>> pending_;
+    bool live_reserved_=false;
     std::size_t outstanding_       = 0;
     std::uint64_t next_request_id_ = 1;
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};

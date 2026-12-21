@@ -22,6 +22,7 @@ void prepare_mtp_draft_input(const Tensor& token, const Weight& table, const Ten
 inline constexpr int kMtpHiddenFcResidualRank = 32;
 inline constexpr std::size_t kMtpHiddenFcResidualWorkspaceBytes = 33792;
 
+// One or eight independent tokens, each requiring kMtpHiddenFcResidualWorkspaceBytes.
 // Add a capped FP32 low-rank residual to each of four represented FP16 FC
 // rows, then add the shared FP16 embedding term. Both additions publish at
 // their own FP16 boundary. The down and transposed up factors are FP32.

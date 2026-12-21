@@ -745,14 +745,14 @@ __global__ void prepare_fast_moe_expert_input(const A16* input,__half* image,std
     *reinterpret_cast<uint4*>(image+pack*8)=detail::volta_instruction_pack8(*reinterpret_cast<const uint4*>(converted));
 }
 
-// T64 router logits are exact FP32 promotions. Compare their ordered
+// Packed router logits are exact FP32 promotions. Compare their ordered
 // float keys, with the lower expert ID breaking ties. Each warp scatters
 // eight distinct winners while independent CTAs pack the expert inputs.
-__global__ void route_t64(const double* scores,double* alpha,double* shared,
-    int* counts,int* slots,const __half* input,__half* image){
+__global__ void route_packed(const double* scores,double* alpha,double* shared,
+    int* counts,int* slots,const __half* input,__half* image,int tokens){
     const int lane=threadIdx.x,token=blockIdx.x;
-    if(token>=64){
-        const int pack=(token-64)*32+lane;
+    if(token>=tokens){
+        const int pack=(token-tokens)*32+lane;
         reinterpret_cast<uint4*>(image)[pack]=detail::volta_instruction_pack8(
             __ldg(reinterpret_cast<const uint4*>(input)+pack));
         return;
@@ -790,7 +790,7 @@ __global__ void route_t64(const double* scores,double* alpha,double* shared,
     if(lane<8){
         const int slot=token*8+lane;
         alpha[slot]=value/denominator;
-        slots[winner*64+atomicAdd(counts+winner,1)]=slot;
+        slots[winner*tokens+atomicAdd(counts+winner,1)]=slot;
     }
     if(lane==0)shared[token]=1./(1.+exp(-scores[token*257+256]));
 }
@@ -798,9 +798,9 @@ __global__ void route_t64(const double* scores,double* alpha,double* shared,
 // Eight warps compute consecutive K64 slices of one 8x32 tile.
 // Each warp owns one fragment element for the ordered FP32 join.
 template<bool Shared,int I>
-__device__ __forceinline__ void control_tile_t64(
+__device__ __forceinline__ void control_tile_packed(
     const __half* input_image,const __half* first_weight,
-    const __half* second_weight,double* output,int tile){
+    const __half* second_weight,double* output,int tile,int tokens){
     const int lane=threadIdx.x%32,warp=threadIdx.x/32;
     constexpr int parents=Shared?2:1;
     __shared__ float slices[8][8][2][32];
@@ -808,7 +808,7 @@ __device__ __forceinline__ void control_tile_t64(
     constexpr int N=Shared?I:257;
     const int token_base=blockIdx.y*8;
     const int row_base=tile*32+qp*8;
-    const auto* x=input_image+(token_base+r)*2048;
+    const auto* x=input_image+(token_base+r<tokens?token_base+r:0)*2048;
     const int weight_offset=(row_base+r)*2048;
     float total[parents]={};
 #pragma unroll 1
@@ -840,7 +840,7 @@ __device__ __forceinline__ void control_tile_t64(
         const int j=warp;
         const int token=token_base+((j&2)|((lane&16)?4:0)|(lane&1));
         const int row=row_base+(j&1)+(((lane>>1)&1)<<1)+((j>>2)<<2);
-        if(row<N){
+        if(row<N && token<tokens){
             double value=total[0]*0x1p-16F;
             if constexpr(Shared)value=(value/(1.+exp(-value)))*(total[1]*0x1p-16F);
             output[static_cast<std::int64_t>(token)*N+row]=value;
@@ -850,12 +850,12 @@ __device__ __forceinline__ void control_tile_t64(
 
 // Independent router and shared expert tiles share a grid. Their
 // destinations are disjoint and selection reads the completed router rows.
-__global__ __launch_bounds__(256,2) void controls_t64(const __half* input,const __half* image,
-    double* scores,double* shared_hidden){
+__global__ __launch_bounds__(256,2) void controls_packed(const __half* input,const __half* image,
+    double* scores,double* shared_hidden,int tokens){
     if(blockIdx.x<9)
-        control_tile_t64<false,128>(input,image,nullptr,scores,blockIdx.x);
+        control_tile_packed<false,128>(input,image,nullptr,scores,blockIdx.x,tokens);
     else
-        control_tile_t64<true,128>(input,image+257*2048,image+385*2048,shared_hidden,blockIdx.x-9);
+        control_tile_packed<true,128>(input,image+257*2048,image+385*2048,shared_hidden,blockIdx.x-9,tokens);
 }
 
 template<bool Shared,int I>
@@ -1461,9 +1461,9 @@ __global__ __launch_bounds__(512,2) void short_down_grouped_fused(
 
 // T64: each warp computes four tokens for the same 32 output rows.
 // Keep the ordered FP64 shared dot and eight route additions in registers.
-__global__ __launch_bounds__(128,3) void merge_shared_t64(
+__global__ __launch_bounds__(128,3) void merge_shared_packed(
     const double* hidden,const __nv_bfloat16* weight,const float* contributions,
-    const double* alpha,const double* scale,__half* output){
+    const double* alpha,const double* scale,__half* output,int tokens){
     const int tid=threadIdx.x,lane=tid&31,warp=tid/32;
     const int row=blockIdx.x*32+lane,first_token=blockIdx.y*16;
     __shared__ double x[16][33];
@@ -1473,7 +1473,7 @@ __global__ __launch_bounds__(128,3) void merge_shared_t64(
     for(int k=0;k<128;k+=32){
 #pragma unroll
         for(int t=0;t<16;t+=4)
-            x[t+warp][lane]=hidden[(first_token+t+warp)*128+k+lane];
+            x[t+warp][lane]=first_token+t+warp<tokens?hidden[(first_token+t+warp)*128+k+lane]:0.;
         const int col=(tid%4)*8;
         const auto raw=__ldg(reinterpret_cast<const uint4*>(weight+(blockIdx.x*32+tid/4)*128+k+col));
         const auto* values=reinterpret_cast<const __nv_bfloat16*>(&raw);
@@ -1491,6 +1491,7 @@ __global__ __launch_bounds__(128,3) void merge_shared_t64(
 #pragma unroll
     for(int t=0;t<4;++t){
         const int token=first_token+warp*4+t;
+        if(token>=tokens)break;
         double sum=sums[t]*scale[token];
 #pragma unroll
         for(int route=0;route<8;++route)
@@ -1531,7 +1532,7 @@ constexpr bool short_router_tile_width(int tokens,int intermediate) {
 }
 
 template<class Allocator>FastMoeScratch allocate_fast_moe(Allocator& arena,int tokens,int intermediate,
-    bool ephemeral_completion=true,bool tile_selection=true,bool defer_route_plan=false,bool verifier8=false,bool batch64=false){
+    bool ephemeral_completion=true,bool tile_selection=true,bool defer_route_plan=false,bool verifier8=false,bool packed_batch=false){
     const bool short_route=tokens<=6 || verifier8;
     FastMoeScratch s;
     s.scores=arena.alloc_bytes(257ULL*tokens*sizeof(double));s.ids=arena.alloc(DType::I32,{8,tokens});
@@ -1540,21 +1541,21 @@ template<class Allocator>FastMoeScratch allocate_fast_moe(Allocator& arena,int t
     s.shared_hidden=arena.alloc_bytes(static_cast<std::size_t>(intermediate)*tokens*sizeof(double));
     if(!short_route){s.counts=arena.alloc(DType::I32,{256});s.slots=arena.alloc(DType::I32,{tokens,256});}
     if(!defer_route_plan){
-        s.groups=arena.alloc(DType::I32,{fast_moe_rows(tokens,verifier8 || batch64)+2,fast_moe_groups(tokens,verifier8 || batch64)});
+        s.groups=arena.alloc(DType::I32,{fast_moe_rows(tokens,verifier8 || packed_batch)+2,fast_moe_groups(tokens,verifier8 || packed_batch)});
         s.group_count=arena.alloc(DType::I32,{1});
     }
     if(!short_route || intermediate>256){
-        const int output_rows=fast_moe_output_rows(fast_moe_rows(tokens,verifier8 || batch64));
+        const int output_rows=fast_moe_output_rows(fast_moe_rows(tokens,verifier8 || packed_batch));
         s.contributions=arena.alloc(DType::FP32,{output_rows,8*tokens});
-        if(!batch64)s.shared_output=arena.alloc_bytes(static_cast<std::size_t>(tokens)*output_rows*sizeof(double));
+        if(!packed_batch)s.shared_output=arena.alloc_bytes(static_cast<std::size_t>(tokens)*output_rows*sizeof(double));
     }
-    if(!short_route && tokens<64)s.control_partials=arena.alloc_bytes(
+    if(!short_route && !packed_batch && tokens<64)s.control_partials=arena.alloc_bytes(
         static_cast<std::size_t>(std::max(257,2*intermediate))*tokens*32*sizeof(float));
     if(tile_selection && short_router_tile_width(tokens,intermediate))
         s.router_tiles=arena.alloc_bytes(32ULL*tokens*sizeof(uint4));
     if(short_route && ephemeral_completion)s.control_completion=arena.alloc(DType::I32,{1});
     if(!short_route || intermediate==128 || (intermediate==256 && (tokens==4 || tokens==5)))s.input_instruction=arena.alloc(DType::FP16,{2048,tokens});
-    if(tokens>=64)s.control_instruction=arena.alloc(DType::FP16,{2048,257+2*intermediate});
+    if(tokens>=64 || packed_batch)s.control_instruction=arena.alloc(DType::FP16,{2048,257+2*intermediate});
     return s;
 }
 
@@ -1589,7 +1590,11 @@ void execute_fast_moe_typed(const Tensor& x,const Weights& w,Tensor& destination
     // routing slots. Keep those in the short eight-row expert schedule,
     // instead of planning mostly empty 32-row prefill tiles. Other public
     // dtypes/weight families and intermediate widths keep their prior route.
-    const bool verifier8=Quantized && I==128 && std::is_same_v<A16,__half> && tokens>=7 && tokens<=8;
+    // A native TP4 draft step has one token from each of eight lanes.
+    // The router and W13 already cover all 64 slots. Draft W2 keeps
+    // the same per-token K4 pairs and reduction as the isolated step.
+    const bool verifier8=I==128 && std::is_same_v<A16,__half> &&
+        (tokens==8 || (Quantized && tokens==7));
     const bool short_route=tokens<=6 || verifier8;
     bool packed_i256=false;
     if constexpr(Quantized && I==256 && std::is_same_v<A16,__half>)
@@ -1600,15 +1605,15 @@ void execute_fast_moe_typed(const Tensor& x,const Weights& w,Tensor& destination
             return tile_selection && w.gate_up_layout==Nvfp4GateUpLayout::VoltaN8K32;
         return false;
     }();
-    // Eight requests of eight rows use the ordinary router and an eight-row
+    // Short prefills and packed verifiers use the ordinary router and an eight-row
     // expert plan. W13 publishes the instruction order consumed by W2.
-    bool batch64=false;
+    bool packed_batch=false;
     if constexpr(Quantized && I==128 && std::is_same_v<A16,__half>)
-        batch64=tokens==64 && w.gate_up_layout==Nvfp4GateUpLayout::VoltaN8K32;
-    auto scratch=allocate_fast_moe(workspace,tokens,I,control_counter==nullptr,tile_selection,defer_route_plan,verifier8,batch64);
-    const int rows=fast_moe_rows(tokens,verifier8 || batch64),maximum_groups=fast_moe_groups(tokens,verifier8 || batch64);
+        packed_batch=tokens>8 && tokens<=64 && w.gate_up_layout==Nvfp4GateUpLayout::VoltaN8K32;
+    auto scratch=allocate_fast_moe(workspace,tokens,I,control_counter==nullptr,tile_selection,defer_route_plan,verifier8,packed_batch);
+    const int rows=fast_moe_rows(tokens,verifier8 || packed_batch),maximum_groups=fast_moe_groups(tokens,verifier8 || packed_batch);
     const auto* input=static_cast<const A16*>(x.data);
-    if(tokens>=64){
+    if(tokens>=64 || packed_batch){
         const auto packs=static_cast<std::int64_t>(tokens+257+2*I)*2048/8;
         prepare_fast_moe_controls<A16,I><<<(packs+255)/256,256,0,stream>>>(input,
             static_cast<const __nv_bfloat16*>(w.router.data),static_cast<const __nv_bfloat16*>(w.shared_gate.data),
@@ -1659,20 +1664,20 @@ void execute_fast_moe_typed(const Tensor& x,const Weights& w,Tensor& destination
             select.template operator()<false>(counter);
         }
     }else{
-        const bool combined=I==128 && tokens==64;
+        const bool combined=I==128 && (tokens==64 || packed_batch);
         if(combined)
-            controls_t64<<<dim3(13,8),256,0,stream>>>(
+            controls_packed<<<dim3(13,(tokens+7)/8),256,0,stream>>>(
                 static_cast<const __half*>(scratch.input_instruction.data),
                 static_cast<const __half*>(scratch.control_instruction.data),
-                static_cast<double*>(scratch.scores.data),static_cast<double*>(scratch.shared_hidden.data));
+                static_cast<double*>(scratch.scores.data),static_cast<double*>(scratch.shared_hidden.data),tokens);
         else launch_fast_moe_controls<false,I>(input,w.router,w.shared_gate,
             static_cast<double*>(scratch.scores.data),scratch,tokens,stream,static_cast<const half*>(w.control_instruction.data));
-        if(batch64){
+        if(packed_batch){
             CUDA_CHECK(cudaMemsetAsync(scratch.counts.data,0,256*sizeof(int),stream));
-            route_t64<<<64+512,32,0,stream>>>(static_cast<const double*>(scratch.scores.data),
+            route_packed<<<tokens*9,32,0,stream>>>(static_cast<const double*>(scratch.scores.data),
                 static_cast<double*>(scratch.alpha.data),static_cast<double*>(scratch.shared_scale.data),
                 static_cast<int*>(scratch.counts.data),static_cast<int*>(scratch.slots.data),
-                static_cast<const __half*>(x.data),static_cast<__half*>(scratch.input_instruction.data));
+                static_cast<const __half*>(x.data),static_cast<__half*>(scratch.input_instruction.data),tokens);
         }else select_experts<<<tokens,32,0,stream>>>(static_cast<const double*>(scratch.scores.data),static_cast<int*>(scratch.ids.data),
             static_cast<double*>(scratch.alpha.data),static_cast<double*>(scratch.shared_scale.data));
         if(!combined)launch_fast_moe_controls<true,I>(input,w.shared_gate_projection,w.shared_up_projection,
@@ -1688,7 +1693,7 @@ void execute_fast_moe_typed(const Tensor& x,const Weights& w,Tensor& destination
         up_multipliers=static_cast<const float*>(w.gate_up_multipliers.data);
         down_multipliers=static_cast<const float*>(w.down_multipliers.data);
     }else{up=w.gate_up.data;down=w.down.data;}
-    if(!short_route && !batch64){
+    if(!short_route && !packed_batch){
         CUDA_CHECK(cudaMemsetAsync(scratch.counts.data,0,256*sizeof(int),stream));
         prefill_expert_scatter<<<(tokens*8+255)/256,256,0,stream>>>(static_cast<const int*>(scratch.ids.data),
             static_cast<int*>(scratch.counts.data),static_cast<int*>(scratch.slots.data),tokens);
@@ -1719,12 +1724,12 @@ void execute_fast_moe_typed(const Tensor& x,const Weights& w,Tensor& destination
                         short_project.template operator()<8,!Quantized>();
                     }
                     else if constexpr(Quantized){
-                        if(tokens==4 || tokens==5 || verifier8 || batch64){
+                        if(tokens==4 || tokens==5 || verifier8 || packed_batch){
                             if constexpr(PackedW13){
                                 const ShortW13Control control{static_cast<const double*>(scratch.scores.data),
                                     static_cast<const int*>(scratch.ids.data),static_cast<double*>(scratch.alpha.data),
                                     static_cast<double*>(scratch.shared_scale.data),tokens};
-                                if((batch64 || verifier8) && !defer_route_plan)
+                                if((packed_batch || verifier8) && !defer_route_plan)
                                     fast_moe_short_up_split8_packed_k32<I,false><<<dim3(I/8,maximum_groups),128,0,stream>>>(
                                         up,up_scales,up_multipliers,static_cast<__half*>(scratch.hidden.data),
                                         static_cast<const __half*>(scratch.input_instruction.data),control,
@@ -1835,11 +1840,11 @@ void execute_fast_moe_typed(const Tensor& x,const Weights& w,Tensor& destination
                     static_cast<const int*>(scratch.group_count.data),down,down_scales,down_multipliers,
                     static_cast<float*>(scratch.contributions.data),first_row);
             if constexpr(Quantized && I==128 && Rows==8 && std::is_same_v<A16,__half>){
-                if(batch64){
-                    merge_shared_t64<<<dim3(64,4),128,0,stream>>>(
+                if(packed_batch){
+                    merge_shared_packed<<<dim3(64,(tokens+15)/16),128,0,stream>>>(
                         static_cast<const double*>(scratch.shared_hidden.data),static_cast<const __nv_bfloat16*>(w.shared_down.data),
                         static_cast<const float*>(scratch.contributions.data),static_cast<const double*>(scratch.alpha.data),
-                        static_cast<const double*>(scratch.shared_scale.data),static_cast<__half*>(destination.data));
+                        static_cast<const double*>(scratch.shared_scale.data),static_cast<__half*>(destination.data),tokens);
                     return;
                 }
             }

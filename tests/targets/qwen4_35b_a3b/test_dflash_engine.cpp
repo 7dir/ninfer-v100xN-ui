@@ -410,6 +410,11 @@ int main(){
             if(mode=="mtp"){
                 options.speculative.backend=SpeculativeBackend::Mtp;
                 options.speculative.draft_tokens=4;
+                if(options.qwen4_short_dense_attention){
+                    options.qwen4_mtp4_early_verify=true;
+                    options.qwen4_mtp4_draft_dense_attention=true;
+                    options.qwen4_mtp4_long_context=true;
+                }
             }
             concurrent(options,coding);
             return 0;

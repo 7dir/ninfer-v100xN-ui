@@ -175,13 +175,14 @@ struct GdnBatch {
 };
 // Each projection tile decodes the same N8/K16 codes for two T8 lanes.
 // Each half of the CTA joins one lane in the original K128 group order.
+template<int T>
 __global__ __launch_bounds__(256,3) void batch_input(const __grid_constant__ GdnBatch batch){
-    constexpr int tiles=3072/16;
+    constexpr int tiles=3072/16,controls=((T+1)/2)*8;
     const int tid=threadIdx.x,lane=tid&31,first=blockIdx.x*2;
     if(blockIdx.y>=tiles){
-        const int i=first+(blockIdx.y-tiles)/32;
+        const int i=first+(blockIdx.y-tiles)/controls;
         const auto& p=batch.state[i];
-        control_body<8,true>(batch.input[i],p,8,(blockIdx.y-tiles)%32);
+        control_body<T,true>(batch.input[i],p,8,(blockIdx.y-tiles)%controls);
         return;
     }
     const int start=blockIdx.y*16;
@@ -190,17 +191,17 @@ __global__ __launch_bounds__(256,3) void batch_input(const __grid_constant__ Gdn
     const int quad=(lane>>2)&3,group=(tid/32)*2+quad/2,row=(lane&3)+((lane&16)?4:0);
     const int offset=(quad&1)*8,weight_row=bank_first+offset+row;
     const auto* codes=reinterpret_cast<const uint4*>(bank.codes+detail::w8_code_offset<2048,true>(weight_row,group*128));
-    __shared__ float scales[256],partial[2][16*8*detail::kW8PairPitch];
+    __shared__ float scales[256],partial[2][16*T*detail::kW8PairPitch];
     scales[group*16+offset+row]=__half2float(__ldg(bank.scales+weight_row*16+group))*0x1p-8F;
     float product[2][8]{};
 #pragma unroll 2
     for(int step=0;step<8;++step){
         const auto raw=__ldcs(codes+step*8);
         const unsigned encoded[4]={raw.x,raw.y,raw.z,raw.w};
-        unsigned act[2][8];
+        unsigned act[2][8]{};
 #pragma unroll
         for(int l=0;l<2;++l)
-            detail::volta_instruction_load16(batch.image[first+l]+row*2048+group*128+step*16,act[l]);
+            if(row<T)detail::volta_instruction_load16(batch.image[first+l]+row*2048+group*128+step*16,act[l]);
         const auto bias=__half2half2(__ushort_as_half(0x6480));
 #pragma unroll
         for(int k=0;k<4;++k){
@@ -218,12 +219,12 @@ __global__ __launch_bounds__(256,3) void batch_input(const __grid_constant__ Gdn
         const int t=(j&2)|((lane&16)?4:0)|(lane&1);
         const int col=offset+(j&1)+(((lane>>1)&1)<<1)+((j>>2)<<2);
 #pragma unroll
-        for(int l=0;l<2;++l)partial[l][(group*8+t)*detail::kW8PairPitch+col]=product[l][j];
+        for(int l=0;l<2;++l)if(t<T)partial[l][(group*T+t)*detail::kW8PairPitch+col]=product[l][j];
     }
     __syncthreads();
     const int l=tid/128,token=tid%8,col=(tid%128)/8;
-    const auto result=detail::w8_n8k16_grouped_join<8>(batch.input[first+l],bank,bank_first,partial[l],scales,token,col);
-    store_projection<8,true,false>(batch.state[first+l],8,start+col,token,result);
+    const auto result=detail::w8_n8k16_grouped_join<T>(batch.input[first+l],bank,bank_first,partial[l],scales,token,col);
+    store_projection<T,true,false>(batch.state[first+l],8,start+col,token,result);
 }
 
 template<int M,int N>
@@ -500,16 +501,18 @@ namespace ninfer::ops {
 void volta_w8_gdn_batch(const std::array<W8GdnLane,8>& lanes,const NativeW8GdnInputWeights& w,
                         cudaStream_t stream){
 #ifdef NINFER_VOLTA_BUILD
+    const int tokens=lanes[0].input.ne[1];
     GdnBatch batch{};
     for(int i=0;i<8;++i){
         const auto& l=lanes[i];
-        if(l.input.ne[1]!=8)throw std::invalid_argument("GDN batch requires eight-token snapshots");
+        if((tokens!=5 && tokens!=8) || l.input.ne[1]!=tokens)throw std::invalid_argument("GDN batch requires uniform T5 or T8 snapshots");
         batch.state[i]=checked_input(l.input,w,l.states,l.initial,l.base,true,l.outputs,l.image,
                                      VoltaW8GdnObserverStores::Omit);
         batch.input[i]=static_cast<const __half*>(l.input.data);
         batch.image[i]=static_cast<const __half*>(l.image.data);
     }
-    batch_input<<<dim3(4,3072/detail::kW8PairWidth+64),256,0,stream>>>(batch);
+    if(tokens==5)batch_input<5><<<dim3(4,3072/detail::kW8PairWidth+48),256,0,stream>>>(batch);
+    else batch_input<8><<<dim3(4,3072/detail::kW8PairWidth+64),256,0,stream>>>(batch);
     CUDA_CHECK(cudaGetLastError());
 #else
     throw std::invalid_argument("W8 GDN batch requires SM70");

@@ -1,5 +1,6 @@
 #include "ninfer/ops/volta_w8_head.h"
 #include "core/device.h"
+#include <algorithm>
 #include <stdexcept>
 
 #ifdef NINFER_VOLTA_BUILD
@@ -198,12 +199,18 @@ __global__ void project_batch(const __grid_constant__ HeadBatch<A16> batch,const
     }
 }
 
+struct ProposalHeads {
+    __nv_bfloat16* output[8];
+    const int* tails[8];
+    int count[8];
+};
+
 // The four producer warps read disjoint K128 spans of the same output
 // tile. Each column merges the original sixteen scaled groups in order.
 template<int Tokens,bool Indexed=false,class A16=__half>
-__global__ __launch_bounds__(128,4) void project_split_k(
+__device__ __forceinline__ void project_split_body(
     const A16* input,const uint4* image,const unsigned char* packed,
-    const __half* scales,__nv_bfloat16* output,int rows,const int* indices,int bank_rows) {
+    const __half* scales,__nv_bfloat16* output,int rows,const int* indices,int bank_rows,__nv_bfloat16* const* destinations=nullptr) {
     constexpr int Groups=Hidden/128;
     const int tile=blockIdx.x,tid=threadIdx.x,lane=tid%32,warp=tid/32;
     const int token_fragment=(lane&3)+((lane&16)?4:0);
@@ -265,18 +272,78 @@ __global__ __launch_bounds__(128,4) void project_split_k(
         for (int group=0;group<Groups;++group)
             total=__fadd_rn(total,partial[group][token][column]);
         const int source=Indexed?__ldg(indices+row):row;
+        auto* dst=destinations?destinations[token]:output+token*rows;
         if(Indexed && static_cast<unsigned>(source)>=static_cast<unsigned>(bank_rows))
-            output[token*rows+row]=__float2bfloat16_rn(-CUDART_INF_F);
-        else output[token*rows+row]=isfinite(total)?__float2bfloat16_rn(total)
+            dst[row]=__float2bfloat16_rn(-CUDART_INF_F);
+        else dst[row]=isfinite(total)?__float2bfloat16_rn(total)
             :__double2bfloat16(dot_fallback(input+token*Hidden,packed,scales,source));
     }
 }
+template<int Tokens,bool Indexed=false,class A16=__half>
+__global__ __launch_bounds__(128,4) void project_split_k(
+    const A16* input,const uint4* image,const unsigned char* packed,
+    const __half* scales,__nv_bfloat16* output,int rows,const int* indices,int bank_rows){
+    project_split_body<Tokens,Indexed>(input,image,packed,scales,output,rows,indices,bank_rows);
+}
+
+template<bool Tail>
+__global__ __launch_bounds__(128,4) void proposal_heads(
+    const __half* input,const uint4* image,const unsigned char* packed,const __half* scales,
+    int common,int bank_rows,const __grid_constant__ ProposalHeads heads){
+    if constexpr(Tail){
+        const int i=blockIdx.y;
+        if(blockIdx.x*32>=heads.count[i])return;
+        project_split_body<1,true>(input+i*Hidden,image+i*(Hidden/8),packed,scales,heads.output[i]+common,
+            heads.count[i],heads.tails[i],bank_rows);
+    }else{
+        project_split_body<8,false>(input,image,packed,scales,nullptr,common,nullptr,bank_rows,heads.output);
+    }
+}
+
 }
 
 }  // namespace ninfer::ops
 #endif
 
 namespace ninfer::ops {
+void volta_w8_proposal_heads(const Tensor& input,const Weight& bank,int common,
+    const std::array<Tensor,8>& tails,const std::array<Tensor,8>& outputs,
+    WorkspaceArena& workspace,cudaStream_t stream){
+#ifdef NINFER_VOLTA_BUILD
+    if(!input.data || input.dtype!=DType::FP16 || input.ne[0]!=Hidden || input.ne[1]!=8 ||
+       input.numel()!=Hidden*8 || !input.is_contiguous() || bank.qtype!=QType::W8G128_F16S ||
+       bank.layout!=QuantLayout::VoltaW8N32K16 || bank.k!=Hidden || bank.group!=128 ||
+       bank.n%32 || !bank.qdata || !bank.scales || common<=0 || common%32 || common>bank.n)
+        throw std::invalid_argument("invalid packed TP4 proposal input or bank");
+    ProposalHeads heads{};
+    int maximum=0;
+    for(int i=0;i<8;++i){
+        const auto& y=outputs[i];
+        const auto& t=tails[i];
+        const int count=t.ne[0];
+        if(!t.data || count<1 || count%32 || t.numel()!=count || !t.is_contiguous() ||
+           t.dtype!=DType::I32 || !y.data || y.dtype!=DType::BF16 || !y.is_contiguous() ||
+           y.ne[0]-common!=count || y.numel()!=y.ne[0])
+            throw std::invalid_argument("invalid packed TP4 proposal tail or output");
+        heads.output[i]=static_cast<__nv_bfloat16*>(y.data);
+        heads.tails[i]=static_cast<const int*>(t.data);
+        heads.count[i]=count;
+        maximum=std::max(maximum,count);
+    }
+    auto scope=workspace.scope();
+    auto* image=static_cast<uint4*>(workspace.alloc_bytes(input.bytes(),alignof(uint4)).data);
+    const auto* x=static_cast<const __half*>(input.data);
+    const auto* packed=static_cast<const unsigned char*>(bank.qdata);
+    const auto* scales=static_cast<const __half*>(bank.scales);
+    prepare_operand<<<8,256,0,stream>>>(x,image,8);
+    proposal_heads<false><<<common/32,128,0,stream>>>(x,image,packed,scales,common,bank.n,heads);
+    proposal_heads<true><<<dim3(maximum/32,8),128,0,stream>>>(x,image,packed,scales,common,bank.n,heads);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    throw std::invalid_argument("requires SM70");
+#endif
+}
+
 void volta_w8_head_batch(const std::array<Tensor,8>& inputs,const Weight& bank,
     const std::array<Tensor,8>& outputs,WorkspaceArena& workspace,cudaStream_t stream){
 #ifdef NINFER_VOLTA_BUILD

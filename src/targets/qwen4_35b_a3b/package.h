@@ -16,7 +16,7 @@ struct LoadedModel {
 };
 struct Loaded {
     Loaded(std::unique_ptr<LoadedModel> model,std::uint32_t vision_max_tokens,
-           std::uint32_t vision_max_item_tokens=kMaximumVisionTokenBudget);
+           std::uint32_t vision_max_item_tokens=kMaximumVisionTokenBudget,std::size_t cache_bytes=kDefaultMediaCacheBytes,bool screen=false);
     std::unique_ptr<LoadedModel> model;
     Frontend frontend;
 };

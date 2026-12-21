@@ -15,6 +15,11 @@
 #include <vector>
 
 namespace ninfer {
+struct LiveDecision {
+    std::string text;
+    std::uint32_t resident=0, prompt=0, rounds=0;
+    bool interrupted=false;
+};
 
 using TokenId = std::int32_t;
 
@@ -81,6 +86,7 @@ enum class SpeculativeBackend : std::uint8_t {
 enum class VisionDevice : std::uint8_t {
     Gpu,
     Cpu,
+    GpuTP4,
 };
 
 enum class DraftSelectionPolicy : std::uint8_t {
@@ -185,7 +191,7 @@ struct EngineOptions {
     // Qwen4 NVFP4 Text/None/MTP: experimental FP16 activations and FP32 compute.
     // Changes arithmetic; independent of the optional complete-history attention profile.
     bool volta_fast_decode             = false;
-    // Experimental Qwen4 TP4 or text TP2 W16 short attention. Eligible prompts use complete
+    // Experimental Qwen4 TP4 or text/CPU Vision TP2 W16 short attention. Eligible prompts use complete
     // causal attention through position 2559 and sparse attention thereafter.
     bool qwen4_short_dense_attention   = false;
     // Experimental head-local full-history attention in the Qwen4 MTP drafter.
@@ -197,7 +203,7 @@ struct EngineOptions {
     // rerank native proposals using committed text when the round starts below position 2560.
     bool qwen4_mtp4_early_verify       = false;
     // Experimental short-prompt W16 HC on SM70 TP2/TP4 native MTP4.
-    // TP2 consumes materialized branch partials and admits text only.
+    // TP2 consumes materialized branch partials and admits text and CPU Vision.
     bool qwen4_hcx_w16                 = false;
     // TP4 text DFlash2 only. Row-sharded prefill can change logits.
     bool qwen4_df2_row_prefill = false;
@@ -395,6 +401,8 @@ struct PromptOptions {
     std::optional<ReasoningEffort> reasoning_effort;
     bool preserve_thinking = false;
     bool add_vision_id     = false;
+    bool compact_screen = false;
+    bool visual_preread = false;
     std::vector<std::string> tool_jsons;
 };
 

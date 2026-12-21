@@ -1,3 +1,4 @@
+#include <ninfer/memory_plan.h>
 #include "targets/qwen4_35b_a3b/impl/model.h"
 #include "targets/qwen4_35b_a3b/package.h"
 #include <ninfer/targets/qwen3_6_27b/package.h>
@@ -95,6 +96,46 @@ int main(){
         require(identity.model_id=="qwen4-35b-a3b" && (identity.weights_id=="nvfp4" || packed),
                 "expected a registered Qwen4 artifact");
         const bool fc32=storage==qwen4::ProjectionStorage::VoltaHcxW16DraftFc;
+        if(fc32){
+            // Must work on a host with no CUDA device, including CUB and Vision planning.
+            EngineOptions opts;
+            opts.artifact_path=path;
+            opts.tp=2;
+            opts.devices={0,1};
+            opts.max_context=1048576;
+            opts.kv_cache=KvCacheStorage::Int8Group64;
+            opts.prefill_chunk=8192;
+            opts.speculative.backend=SpeculativeBackend::Mtp;
+            opts.speculative.draft_tokens=4;
+            opts.speculative.proposal_head=ProposalHead::Optimized;
+            opts.volta_fast_decode=opts.qwen4_short_dense_attention=opts.qwen4_hcx_w16=true;
+            opts.qwen4_mtp4_draft_dense_attention=opts.qwen4_mtp4_early_verify=opts.qwen4_mtp4_long_context=true;
+            opts.kv_capacity=KvCapacityPolicy::explicit_capacity(opts.max_context);
+            const auto dense=estimate_qwen4_memory(opts);
+            opts.ram_kv.gpu_tokens=131072;
+            opts.ram_kv.context_per_gpu_token=1;
+            opts.kv_capacity=KvCapacityPolicy::explicit_capacity(opts.ram_kv.gpu_tokens);
+            const auto ram=estimate_qwen4_memory(opts);
+            for(int r=0;r<2;++r){
+                require(dense.devices[r].weights_bytes==ram.devices[r].weights_bytes &&
+                        dense.devices[r].kv_pool_bytes>ram.devices[r].kv_pool_bytes,
+                        "RAM-KV did not reduce the GPU pool at fixed logical capacity");
+            }
+            opts.ram_kv.budget_bytes=1;
+            bool rejected=false;
+            try{ (void)estimate_qwen4_memory(opts); }catch(const std::invalid_argument&){ rejected=true; }
+            require(rejected,"offline planner accepted an undersized RAM archive");
+            opts.ram_kv={};
+            opts.tp=4;
+            opts.devices={0,1,2,3};
+            opts.prefill_chunk=4096;
+            opts.max_context=262144;
+            opts.kv_capacity=KvCapacityPolicy::explicit_capacity(opts.max_context);
+            opts.enable_vision=true;
+            opts.vision_device=VisionDevice::GpuTP4;
+            opts.vision_max_tokens=4096;
+            require(estimate_qwen4_memory(opts).devices[3].workspace_bytes>0,"missing TP4 Vision workspace");
+        }
         const auto widths=packed && !fc32?std::vector<int>{2,4}:
             packed?std::vector<int>{4}:std::vector<int>{1,2,4};
         for(int ranks:widths)for(bool mtp:{false,true}){

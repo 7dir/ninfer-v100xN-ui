@@ -24,7 +24,7 @@ OUT=args.output
 OUT.mkdir(parents=True,exist_ok=True)
 work=json.loads(gzip.decompress(args.workload.read_bytes()) if args.workload.suffix=='.gz' else args.workload.read_text())
 cases={row['id']:row for row in work['requests']}
-series=['NInfer MTP4','NInfer DF2-7','NInfer adaptive','1Cat MTP4','1Cat DF2-7']
+series=['fly MTP4','fly DF2-7','fly adaptive','1Cat MTP4','1Cat DF2-7']
 labels={'code-chat':'Code','story':'Chinese story','translation':'Translation','logic':'Logic','jsonl':'JSONL','math':'AIME','arithmetic':'Arithmetic','multilingual':'Multilingual','mixed':'Mixed opening'}
 colors=['#164f83','#05715f','#7241a0','#a44b13','#8e354c']
 def digest(ids):
@@ -90,9 +90,9 @@ def draw(mode,docs):
             for spine in ax.spines.values():spine.set_visible(False)
         setting='Optimized profiles' if mode=='on' else 'Short dense attention and row prefill disabled'
         fig.suptitle(f'Qwen4 35B-A3B · {title} ({unit})\n4 × V100-SXM2 16 GB / TP4 / {setting}',fontsize=17)
-        capacity='NInfer MTP4 reserves 1M. Other profiles reserve 256K.' if mode=='on' else 'All profiles reserve 256K.'
+        capacity='fly MTP4 reserves 1M. Other profiles reserve 256K.' if mode=='on' else 'All profiles reserve 256K.'
         fig.supxlabel(f'Green outlines mark the best result in each row. {capacity} Chunk 4,096.\n'
-                     'Greedy, thinking off, no prefix reuse. One run per cell, 513 outputs, 512 timed, EOS ignored. NInfer INT8 G64 KV / 1Cat 1.6.1 FP16 KV.',fontsize=10)
+                     'Greedy, thinking off, no prefix reuse. One run per cell, 513 outputs, 512 timed, EOS ignored. fly INT8 G64 KV / 1Cat 1.6.1 FP16 KV.',fontsize=10)
         name=('decode' if metric=='committed_wall_tok_s' else 'ttft')+f'-{mode}'
         fig.savefig(OUT/f'{name}.svg')
         fig.savefig(OUT/f'{name}.png',dpi=160)
@@ -113,7 +113,7 @@ def draw_code(docs):
         for spine in ax.spines.values():spine.set_visible(False)
     fig.suptitle('Qwen4 35B-A3B  /  Code decode  ·  committed tok/s',fontsize=18,weight='bold')
     fig.supxlabel('4 × V100-SXM2 16 GB  /  TP4  /  Optimized profiles  /  Greedy, thinking off  /  One warmed run, 512 timed tokens\n'
-                  'NInfer INT8 G64 KV  /  1Cat 1.6.1 FP16 KV  /  NInfer MTP4 reserves 1M, all others 256K',fontsize=10)
+                  'fly INT8 G64 KV  /  1Cat 1.6.1 FP16 KV  /  fly MTP4 reserves 1M, all others 256K',fontsize=10)
     fig.savefig(OUT/'code-controls.svg')
     fig.savefig(OUT/'code-controls.png',dpi=160)
     plt.close(fig)

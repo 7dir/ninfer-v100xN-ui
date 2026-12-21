@@ -95,7 +95,7 @@ def main() -> None:
     for soname, source in sorted(libraries.items()):
         shutil.copy2(source.resolve(), destination / 'lib' / soname)
     # Include the launchers and the two shipped user configurations, without model weights.
-    for file in ('ninfer_tui.py', 'ninfer_gui.py', 'ninfer_web.py', 'gui_cache.py', 'launcher_command.py',
+    for file in ('ninfer_tui.py', 'ninfer_gui.py', 'ninfer_web.py', 'qwen4_download.py', 'gui_cache.py', 'launcher_command.py',
                  'launcher_sampling.py', 'launcher_model.py', 'launcher_configs.py', 'launcher_resources.py'):
         shutil.copy2(repo / 'tools/v100' / file, destination / 'tools/v100' / file)
     shutil.copytree(repo / 'tools/v100/configs', destination / 'tools/v100/configs')

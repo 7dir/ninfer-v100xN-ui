@@ -432,6 +432,11 @@ add_library(ninfer_media_decode STATIC
   media/decode/vision_patches.cpp)
 ninfer_internal_includes(ninfer_media_decode)
 target_link_libraries(ninfer_media_decode PRIVATE PkgConfig::FFMPEG)
+pkg_check_modules(WEBP QUIET IMPORTED_TARGET libwebp)
+if(TARGET PkgConfig::WEBP)
+  target_link_libraries(ninfer_media_decode PRIVATE PkgConfig::WEBP)
+  target_compile_definitions(ninfer_media_decode PRIVATE NINFER_WEBP=1)
+endif()
 
 if(NINFER_BUILD_MEDIA_ACQUIRE)
   # Product-only path/data/HTTP acquisition. No target package links this library.
@@ -500,6 +505,7 @@ if(NINFER_BUILD_SERVE)
     serve/generation_service.cpp
     serve/external_vision.cpp
     serve/request_log.cpp
+    serve/live_http.cpp
     serve/http_server.cpp
     serve/responses_http.cpp
     serve/serve_options.cpp)

@@ -131,7 +131,7 @@ void prepare_short_indexed_attention(const ShortIndexedAttentionInput& input,
                                      const Tensor& value, const PagedKVLayerView& cache,
                                      cudaStream_t stream, const Tensor& dense_kv = {});
 
-// Eight TP4 verifier lanes, each with H4 and T8. All use the same layer
+// Eight TP4 verifier lanes, each with H4 and T8 or dense T5. All use the same layer
 // norms. Each owns its positions, history, KV pages and output banks.
 // Sparse lanes produce index queries, dense lanes write the FP16 mirror.
 // One launch uses a uniform mode and leaves accepted history unpublished.
@@ -154,7 +154,7 @@ void prepare_short_indexed_attention_batch(const std::array<ShortIndexedAttentio
 // Slots 2048..2050 contain the current incomplete group's causally visible tokens,
 // padded with -1. Complete history remains eligible; no resident-window policy.
 // Inputs and output are disjoint. Caller-owned scratch has stable Graph addresses.
-[[nodiscard]] std::size_t causal_group_topk_workspace_bytes(int groups, int tokens);
+[[nodiscard]] std::size_t causal_group_topk_workspace_bytes(int groups, int tokens, bool host_estimate=false);
 void causal_group_topk(const Tensor& scores, const Tensor& positions,
                        Tensor& indices, WorkspaceArena& workspace, cudaStream_t stream);
 

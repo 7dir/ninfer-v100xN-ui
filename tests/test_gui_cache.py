@@ -315,9 +315,10 @@ class GuiCacheDisplay(unittest.TestCase):
         self.gui.save_named_configuration('27B settings')
         qwen3 = self.gui.configuration()
 
-        self.gui.model_tabs.setCurrentIndex(1)
+        with patch.dict(os.environ, NINFER_35B_ARTIFACT=str(self.gui.repo / 'missing.ninfer')):
+            self.gui.model_tabs.setCurrentIndex(1)
         self.assertEqual(self.gui.configuration()['model_profile'], '35b')
-        self.assertEqual(self.gui.qwen4_profile.currentData(), 'tp4-dflash7')
+        self.assertEqual(self.gui.qwen4_profile.currentData(), 'tp4-mtp4-frozen')
         self.assertEqual(self.gui.max_context.maximum(), 1048576)
         self.assertEqual(self.gui.vision_device.currentText(), 'cpu')
         self.assertFalse(self.gui.ram_kv.isHidden())
@@ -364,6 +365,23 @@ class GuiCacheDisplay(unittest.TestCase):
         finally:
             restored.close()
 
+    def test_qwen4_dual_card_capacity_switch(self):
+        self.gui.model_tabs.setCurrentIndex(1)
+        for profile, cap in [('tp2-mtp4-1m', 'auto'), ('tp2-mtp4-32g', '1048576'), ('tp2-mtp4-1m', 'auto')]:
+            self.gui.qwen4_profile.setCurrentIndex(self.gui.qwen4_profile.findData(profile))
+            settings = self.gui.configuration()
+            self.assertEqual(settings['max_context'], 1048576)
+            self.assertEqual(settings['ram_kv'], cap == 'auto')
+            self.assertEqual(settings['ram_window'], 286720 if cap == 'auto' else 0)
+            self.assertEqual(settings['kv_capacity'], cap)
+            self.assertTrue(settings['prefix_reuse'])
+            self.assertTrue(settings['vision'])
+            self.assertEqual(settings['vision_device'], 'cpu')
+            self.assertEqual(settings['prefix_cache_tokens'], 1048576)
+            self.assertTrue(settings['qwen4_short_dense_attention'])
+            self.assertEqual('--ram-kv-window' in self.gui._command(), cap == 'auto')
+            self.assertIn('--qwen4-mtp4-long-context', self.gui._command())
+
     def test_qwen4_df2_preset_policy_controls_and_persistence(self):
         from tools.v100.launcher_command import QWEN4_W16
         artifact = self.gui.repo / 'df2.ninfer'
@@ -378,7 +396,9 @@ class GuiCacheDisplay(unittest.TestCase):
         directory = json.dumps({'identity': {'model_id': 'qwen4-35b-a3b', 'weights_id': QWEN4_W16},
                                 'objects': objects}).encode()
         artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
-        self.gui.model_tabs.setCurrentIndex(1)
+        with patch.dict(os.environ, NINFER_35B_ARTIFACT=str(artifact)):
+            self.gui.model_tabs.setCurrentIndex(1)
+        self.assertEqual(self.gui.qwen4_profile.currentData(), 'tp4-dflash7')
         self.assertEqual(self.gui.draft_selection.currentText(), 'fixed')
         self.assertTrue(self.gui.draft_selection.isEnabled())
         self.gui.artifact.setText(str(artifact))

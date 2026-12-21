@@ -120,10 +120,10 @@ struct QsaBatch {
     Projections projections[8];
 };
 
-template<bool IndexQueries>
+template<bool IndexQueries,int T>
 __global__ __launch_bounds__(128,4) void project_batch(const __grid_constant__ QsaBatch batch) {
     const int i=blockIdx.x;
-    project_body<8,true>(batch.input[i],batch.instruction[i],batch.projections[i],IndexQueries,blockIdx.y);
+    project_body<T,true>(batch.input[i],batch.instruction[i],batch.projections[i],IndexQueries,blockIdx.y);
 }
 
 bool matrix(const Tensor& t, int rows, int tokens) {
@@ -139,6 +139,9 @@ void volta_w8_qsa_batch(const std::array<W8QsaLane,8>& lanes,
     const std::array<const Weight*,4>& weights,bool index_queries,cudaStream_t stream) {
 #ifdef NINFER_VOLTA_BUILD
     QsaBatch batch;
+    const int tokens=lanes[0].input.ne[1];
+    if(tokens!=8 && !(tokens==5 && !index_queries))
+        throw std::invalid_argument("W8 QSA batch requires T8 or dense T5");
     constexpr std::array rows{2048,256,256,640};
     for(int b=0;b<4;++b){
         if(!weights[b] || !detail::volta_w8_projection_weight(*weights[b],rows[b],kHidden,QuantLayout::VoltaW8N8K16))
@@ -146,20 +149,21 @@ void volta_w8_qsa_batch(const std::array<W8QsaLane,8>& lanes,
     }
     for(int i=0;i<8;++i){
         const auto& lane=lanes[i];
-        if(!matrix(lane.input,kHidden,8) || !matrix(lane.instruction,kHidden,8) ||
+        if(!matrix(lane.input,kHidden,tokens) || !matrix(lane.instruction,kHidden,tokens) ||
            reinterpret_cast<std::uintptr_t>(lane.instruction.data)%16)
-            throw std::invalid_argument("invalid T8 W8 sparse projection input");
+            throw std::invalid_argument("invalid batched W8 sparse projection input");
         batch.input[i]=static_cast<const __half*>(lane.input.data);
         batch.instruction[i]=static_cast<const __half*>(lane.instruction.data);
         for(int b=0;b<4;++b){
-            if(!matrix(lane.output[b],rows[b],8))
-                throw std::invalid_argument("invalid T8 W8 sparse projection output");
+            if(!matrix(lane.output[b],rows[b],tokens))
+                throw std::invalid_argument("invalid batched W8 sparse projection output");
             batch.projections[i].bank[b]={detail::volta_w8_row_bank(*weights[b]),
                 static_cast<__half*>(lane.output[b].data)};
         }
     }
-    if(index_queries)project_batch<true><<<dim3(8,3200/detail::kW8PairWidth),128,0,stream>>>(batch);
-    else project_batch<false><<<dim3(8,2688/detail::kW8PairWidth),128,0,stream>>>(batch);
+    if(index_queries)project_batch<true,8><<<dim3(8,3200/detail::kW8PairWidth),128,0,stream>>>(batch);
+    else if(tokens==5)project_batch<false,5><<<dim3(8,2688/detail::kW8PairWidth),128,0,stream>>>(batch);
+    else project_batch<false,8><<<dim3(8,2688/detail::kW8PairWidth),128,0,stream>>>(batch);
     CUDA_CHECK(cudaGetLastError());
 #else
     (void)lanes; (void)weights; (void)index_queries; (void)stream;

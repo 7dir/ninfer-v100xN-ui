@@ -525,7 +525,7 @@ std::string format_server_start_json(
           {"kv_cache", kv_cache_name(options.kv_cache)},
           {"vision", options.enable_vision || !options.vision_api_base_url.empty()},
           {"vision_device", !options.vision_api_base_url.empty() ? "external" :
-                            (options.vision_device == VisionDevice::Cpu ? "cpu" : "gpu")},
+                            (options.vision_device == VisionDevice::Cpu ? "cpu" : options.vision_device == VisionDevice::GpuTP4 ? "gpu-tp4" : "gpu")},
           {"vision_max_tokens", std::min(options.max_context, options.vision_max_tokens)},
           {"cuda_graph", options.use_cuda_graph},
           {"prefix_reuse", options.allow_prefix_reuse},

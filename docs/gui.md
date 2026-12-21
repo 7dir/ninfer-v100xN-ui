@@ -1,4 +1,4 @@
-# NInfer 控制台
+# fly 控制台
 
 `tools/v100/ninfer_gui.py` 是一个本地 PyQt 控制台。它只管理由窗口启动的
 `ninfer-serve` 子进程，不修改驱动、IOMMU、GRUB 或系统服务。窗口关闭时会询问是否
@@ -8,13 +8,26 @@ WebUI 和 PyQt 在顶部切换 **27B** 与 **35B**。两页分别保存启动参
 35B 对应 Qwen4 35B-A3B NVFP4，默认使用本地端口 6202 和 INT8 KV。图片与视频默认选择 CPU 视觉塔，可切换到 GPU。思考上限默认为 30000 tokens。
 选择实验性 **TP4 MTP4** 时需指定 W16 或 FC32
 模型文件。该配置使用 Fast Decode 和短输入优化，保留采样设置。早期验证适用于满足条件的 Greedy 请求，
-输出可能改变。长上下文实验需在 CLI 显式传入 `--qwen4-mtp4-long-context`。
+输出可能改变。下列三套 MTP4 推荐配置自动启用长上下文实验。
 35B 实验页也提供双卡 Text/CPU Vision RAM-KV。GPU 窗口可小于逻辑上下文，原始 Q8 KV 暂存到内存；
-发生换页后只关注驻留历史，可能影响长上下文质量。启用后关闭前缀复用，图片需选择 CPU。
-CPU 图片与 RAM-KV 的组合仍待实机验证。
+发生换页后只关注驻留历史，可能影响长上下文质量。双卡 FC32 默认启用 CPU 视觉（每请求 4096 个视觉 token）和前缀复用。
 双卡 W8/N8K16/W13/W2 模型需要 Fast Decode；实验 TP2 W16 MTP4 需 W16 草稿容器，
-仅支持纯文本并保留四草稿。FC32 和 TP4 短密集注意力、早期验证仍限四卡。
-35B 显存面板显示当前设备用量，启动后由引擎报告实际分配。PyQt 在本地子进程运行时锁定模型选择。
+仅支持纯文本并保留四草稿。双卡 FC32 的两个推荐配置使用 W8 目标头。实验配置 `tp2-mtp4-bf16` 复用四卡索引版模型，使用 BF16 目标头和 W8 草稿头，1M RAM-KV，280K 驻留，chunk 2560，支持图片前缀复用。16 GB 卡的显存余量很小。
+
+| 推荐预设 | 权重 | 每请求上下文 | GPU KV | Prefill chunk |
+| --- | --- | ---: | ---: | ---: |
+| 双卡 16 GB | 1208 W8 FC32 | 1048576 | RAM-KV 286720 | 5632 |
+| 双卡 32 GB | 1208 W8 FC32 | 1048576 | 1048576，关闭 RAM-KV | 8192 |
+| 四卡 | 1208 BF16 目标头和索引 | 1048576 | 1048576 | 4096 |
+
+双卡推荐预设均启用 MTP4、Greedy、CUDA Graph、优化草稿头、Fast Decode、W16、短稠密注意力、草稿稠密注意力、早期验证和长上下文路径。
+双卡前缀树预算为 1048576 tokens，缓存历史分支额外占用主机内存。16 GB 版默认打开 KVMem。GPU 驻留预算为 286720 tokens，按 1:1 增长至上限。主机 KV 归档始终覆盖全部 1048576 tokens，字节上限过低时拒绝启动。换出的 KV 保留在主机内存，检索可能遗漏历史信息。手动关闭 RAM-KV 并保留 KV 容量 auto 可将上下文限制为 GPU 能完整驻留的长度。
+切换配置后请核对 WebUI 的草稿版本提示。旧版本模型需先按[增量包说明](https://huggingface.co/tuxjhtd/Qwen4-35B-A3B-NVFP4-NInfer#optional-1208-mtp-update)更新。
+四卡八并发另选 `tp4-mtp4-c8`，每路 4096 tokens，纯文本，chunk 2048。[八路实测](qwen4-release.md#native-mtp4-with-eight-concurrent-requests)分别列出 HTTP 总吞吐和满批解码速度。双卡 32 GB 版性能待实测。
+
+35B 显存面板按引擎的权重分片、KV、持久状态和工作区逐卡预估，额外计入 0.25–0.75 GiB 的 CUDA 和 Graph 余量。双卡 FC32 手动将 GPU 驻留预算设为 0 时，启动前按小窗口预估。权重加载后，引擎按两卡中较小的可用显存预留 160 MiB，以 64 tokens 为一页取能容纳的最大窗口。WebUI 显示最终窗口。
+
+WebUI 主机内存条显示推理主机已用、可用内存和启动后的服务进程 RSS。已用内存按 Linux MemTotal 减去 MemAvailable 计算，RSS 已包含在主机统计中。双卡基础预估包含映射权重、CPU 视觉塔和可选的活动 KV 归档。1M MTP4 归档约 11.34 GiB，带 CPU 视觉的双卡基础合计约 33.03 GiB。1M 历史分支用满时，KV 与检索索引约另需 12.72 GiB。检查点、临时缓冲和系统用量另计。PyQt 在本地子进程运行时锁定模型选择。
 
 ### 35B 的 DF2-7 与 MTP4 自适应
 
@@ -30,8 +43,10 @@ PyQt 在 **模型 → 执行配置** 中选择预设。选择含 DFlash2 草稿�
 | `tp4-dflash7-c8` | 固定 DF2-7 | 8 | 4096 | 2048 | 短稠密注意力、按行预填充 |
 | `tp4-adaptive-c8` | MTP4 + DF2-7 自适应 | 8 | 4096 | 2048 | 按行预填充 |
 
-上述预设均开启 Fast Decode、CUDA Graph 和 Greedy，使用 TP4 纯文本与完整 GPU INT8 KV。
-开启前缀复用，关闭 Vision 和 RAM-KV，presence 和 frequency penalty 必须为 0。
+上述预设均开启 Fast Decode、CUDA Graph 和 Greedy，使用 TP4 与完整 GPU INT8 KV。
+默认开启前缀复用，关闭 Vision 和 RAM-KV，presence 和 frequency penalty 必须为 0。
+开发版单路 DF2 和自适应支持勾选 Vision，选择 GPU 或 CPU 视觉塔。模型需包含视觉权重。八路仍限纯文本。
+视觉设备选 `gpu-tp4` 时，四卡各保存一份视觉塔权重。合并后不少于 96 个视觉 token 的图片按位置分配到四卡。此实验可能改变输出。常规 `gpu` 只在首卡编码。实验性按行预填充也可用于 FC32 推荐预设。
 预设保留本机模型路径与 API 地址。每路独立保留 KV，增加并发或上下文都会增加显存需求。
 八路预设默认最多输出 1024 个 token，单路为 128000，实际可用长度受剩余上下文限制。
 
@@ -42,6 +57,12 @@ PyQt 在 **模型 → 执行配置** 中选择预设。选择含 DFlash2 草稿�
 短稠密注意力只用于固定 DF2-7，输入至多 2051 token 时覆盖位置 2560 之前的部分，
 之后回到稀疏注意力。两项实验都可能改变输出。具名配置会保存策略、间隔、并发和实验开关。
 
+## 运行中调整默认参数（开发版）
+
+WebUI 和 PyQt 可在服务就绪后点 **应用改动**。默认输出长度、思考预算、思考开关、保留思考、前缀复用和允许的采样设置从下一次请求生效。请求显式参数仍按原规则覆盖默认值。强制 Greedy 的预设不能取消该限制。模型、视觉塔、上下文、历史预算、并发和解码后端需要停服修改。
+
+网络块设备可在启动前设置 `NINFER_CACHE_WEIGHTS=1`，让内核页缓存加速重复加载。首次读取和缓存淘汰后仍受存储带宽限制。
+
 ## WebUI
 
 ```bash
@@ -49,6 +70,23 @@ python3 tools/v100/ninfer_web.py --port 6201
 ```
 
 在浏览器打开 `http://127.0.0.1:6201`，或用 `/#35b` 直达 35B 页。
+
+在 **35B → 下载模型 · MTP 1208** 选择 Hugging Face 或 HF Mirror，填写运行 WebUI 的机器上的绝对目录，点击 **一键下载**。默认直接下载 BF16 完整版，只需预留 45 GiB。
+请使用支持硬链接的文件系统。增量合成还需安装 `zstd`。默认目录为仓库下的 `models/qwen4`。
+可把[原版 FC32 和增量包](https://huggingface.co/tuxjhtd/Qwen4-35B-A3B-NVFP4-NInfer/tree/main)按仓库目录结构放在该目录复用。
+每步显示独立进度。暂停会保留下载分片，合成中断后需重新合成。重新打开页面可查看后台任务。
+所有文件都通过固定 SHA-256 校验，已有同名文件不会被覆盖。完成后选对应的双卡或四卡配置，点击 **填入模型并生成配置**，再自行启动服务。
+
+| 1208 版本 | 全新安装预留 | 对应配置 |
+| --- | ---: | --- |
+| BF16 FC32（默认直下） | 45 GiB | TP4 MTP4、TP4 八并发、实验 TP2 BF16 |
+| BF16 FC32（增量合成） | 133 GiB | TP4 MTP4、TP4 八并发、实验 TP2 BF16 |
+| W8 FC32 | 88 GiB | TP2 16 GB、32 GB 和 MTP3 |
+
+选择增量合成时，BF16 版在 W8 版基础上增加约 1.25 GiB 索引增量，生成独立文件，保留原模型和 W8 版。BF16 指目标词表头，草稿头仍为 W8。
+两版保留原 FC32 校正和 NVFP4 专家，双卡 GPQA 子集均为 19/20，错题不同，不能据此断言无损。两版都不带 DF2。
+
+
 `--binary` 和 `--artifact` 设置 27B 默认路径，`--binary-35b` 和 `--artifact-35b` 设置 35B 默认路径。
 PyQt、WebUI 和 TUI 也读取 `NINFER_35B_BINARY` 和 `NINFER_35B_ARTIFACT`。
 WebUI 只监听本机回环地址，远程主机可通过 SSH 端口转发访问。它包含下面的 PyQt 启动参数、
@@ -300,7 +338,7 @@ API 客户端也可读取缓存命中数：OpenAI Chat 使用
 Responses 使用 `usage.input_tokens_details.cached_tokens`，Anthropic Messages 使用
 `usage.cache_read_input_tokens`。详见 [HTTP serving](serving.md)。
 
-以下为 27B 的缓存规则。35B 的三套推荐预设默认开启[前缀树](qwen4-release.md#prefix-tree-in-v041)，历史分支默认预算为 384000 tokens。
+以下为 27B 的缓存规则。35B 的 TP4 MTP4、DF2 和自适应预设默认开启[前缀树](qwen4-release.md#prefix-tree-in-v041)，历史分支默认预算为 384000 tokens。
 
 普通 Text/MTP 请求还会在 RAM 中保存有界的完整循环状态检查点。下一次输入较短或
 只修改后半段时，可恢复公共前缀内最近的检查点，再重算余下部分；命中数只计真正

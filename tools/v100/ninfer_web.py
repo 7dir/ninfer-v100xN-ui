@@ -16,13 +16,14 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from gui_cache import CacheMonitor
+from qwen4_download import ModelDownload
 from launcher_command import (QWEN4_RECOMMENDED, QWEN4_DF2_PROFILES, QWEN4_MODEL, QWEN4_NATIVE_CONTEXT,
-                              QWEN4_PROFILES, build_command, display_command, local_path, qwen4_configuration, qwen4_defaults,
+                              QWEN4_PROFILES, automatic_tp2_window, estimate_qwen4, build_command, display_command, local_path, qwen4_configuration, qwen4_defaults, qwen4_profile_artifact, qwen4_draft_revision,
                               runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
 from launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
-from launcher_model import ModelControl
+from launcher_model import ModelControl, update_defaults, LIVE_FIELDS
 from launcher_resources import (DEFAULT_RAM_RATIO, LoadStage, MemoryOptions, artifact_identity,
-                                estimate_memory, query_gpu_memory, ram_kv_cap)
+                                estimate_memory, query_gpu_memory, ram_kv_cap, host_memory, qwen4_tp2_host_plan)
 from launcher_sampling import SAMPLING_LIMITS, validate_sampling
 
 ASSETS = Path(__file__).with_name('web')
@@ -45,14 +46,14 @@ DEFAULTS = {
 }
 CHOICES = {'model_profile': ('27b', '35b'), 'qwen4_profile': QWEN4_PROFILES, 'tp': ('1', '2', '4'), 'pp': ('1', '2'), 'kv_dtype': ('int8', 'bf16'),
            'draft_selection': ('fixed', 'acceptance', 'throughput', 'phase', 'phase-probe'),
-           'spec': ('none', 'mtp', 'dflash'), 'vision_device': ('gpu', 'cpu')}
+           'spec': ('none', 'mtp', 'dflash'), 'vision_device': ('gpu', 'cpu', 'gpu-tp4')}
 LIMITS = {'port': (1, 65535), 'max_context': (128, QWEN4_NATIVE_CONTEXT), 'max_concurrency': (1, 8),
           'prefill_chunk': (128, 1048576), 'pipeline_chunks': (1, 8), 'draft_tokens': (0, 15),
           'draft_selection_interval': (1, 2147483647),
           'vision_max_tokens': (1, 32768), 'default_max_tokens': (1, 1048576),
           'prefix_cache_tokens': (0, 100000000), 'thinking_budget': (0, 2147483647),
           'esp_strength_percent': (0, 100),
-          'ram_window': (0, 262144)}
+          'ram_window': (0, 1048576)}
 
 
 def normalize(settings: dict, defaults: dict) -> dict:
@@ -97,6 +98,8 @@ def validate(repo: Path, values: dict) -> None:
     if values['model_profile'] == '35b':
         validate_qwen4(values, artifact)
         return
+    if values['vision_device'] == 'gpu-tp4':
+        raise ValueError('gpu-tp4 仅支持 35B')
     if artifact_identity(artifact).get('model_id') == QWEN4_MODEL:
         raise ValueError('请在 35B 页面启动 Qwen4 模型')
     spec = values['spec']
@@ -152,6 +155,7 @@ class Launcher:
     def __init__(self, repo: Path, library: Path, binary: str, artifact: str,
                  binary_35b: str, artifact_35b: str):
         self.repo = repo
+        self.download = ModelDownload(repo)
         self.defaults = DEFAULTS.copy()
         self.defaults['binary'] = binary or str(next(
             (candidate for candidate in (repo / folder / 'apps/ninfer-serve' for folder in
@@ -160,9 +164,8 @@ class Launcher:
         model_paths = (repo / 'models/quasar-v3/qwen3_8_27b_nvfp4.ninfer',
                        Path('/Models/ninfer-V100X2/quasar-v3/qwen3_8_27b_nvfp4.ninfer'))
         self.defaults['artifact'] = artifact or str(next((p for p in model_paths if p.is_file()), model_paths[0]))
-        native = self.defaults | qwen4_defaults(repo)
+        native = self.defaults | qwen4_defaults(repo, artifact_35b)
         native['binary'] = binary_35b or native['binary']
-        native['artifact'] = artifact_35b or native['artifact']
         self.defaults = {'27b': self.defaults, '35b': native}
         suffix = '.profiles.json'
         library_35b = library.with_name(library.name.removesuffix(suffix) + '.35b' + suffix)
@@ -210,7 +213,9 @@ class Launcher:
         self.starts += 1
         monitor = CacheMonitor(Path(self.directory.name) / f'requests-{self.starts}.jsonl')
         command = build_command(self.repo, settings, monitor.path, keys)
-        env = runtime_environment(self.repo, Path(command[0]))
+        env = runtime_environment(self.repo, Path(command[0]), settings)
+        self.launcher_token = secrets.token_hex(32)
+        env['NINFER_LAUNCHER_TOKEN'] = self.launcher_token
         process = subprocess.Popen(command, cwd=self.repo, env=env, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
         self.monitor = monitor
@@ -222,7 +227,7 @@ class Launcher:
         self.stage = LoadStage()
         self.stage.label, self.stage.percent = '初始化进程', None
         self.logs.clear()
-        self.logs.append('$ ' + display_command(command) + '\n')
+        self.logs.append('$ ' + display_command(command, settings=settings) + '\n')
         self.last_error = ''
         self.control = ModelControl(self.origin, keys.get('api_key', ''))
         threading.Thread(target=self.read_output, args=(process,), daemon=True).start()
@@ -252,7 +257,8 @@ class Launcher:
             if model and self.stage.ready:
                 model.poll()
             cache = {key: value for key, value in vars(self.monitor).items() if key != 'path'}
-            return {'running': self.process is not None, 'ready': self.stage.ready,
+            return {'host_memory': host_memory(self.process.pid if self.process else None),
+                    'download': self.download.status(), 'running': self.process is not None, 'ready': self.stage.ready,
                     'label': self.stage.label, 'progress': self.stage.percent,
                     'origin': self.origin, 'model_profile': self.service_profile, 'log': ''.join(self.logs),
                     'cache': cache, 'model': model.state if model else 'unknown',
@@ -277,7 +283,22 @@ class Launcher:
             volta_long_attention=value('volta_long_attention'), volta_fast_decode=value('volta_fast_decode'))
         artifact = local_path(self.repo, value('artifact'))
         qwen4 = value('model_profile') == '35b'
-        estimates = estimate_memory(artifact, options) if not qwen4 and artifact.is_file() else []
+        dynamic = qwen4 and automatic_tp2_window(settings)
+        if dynamic:
+            with self.lock:
+                cap = self.stage.resolved_kv if self.process and self.service_profile == '35b' else 0
+        estimates, estimate_error, host_plan = [], '', None
+        if artifact.is_file():
+            try:
+                if qwen4:
+                    planner = local_path(self.repo, self.defaults['35b']['binary'])
+                    estimates = estimate_qwen4(self.repo, settings, planner, cap if dynamic else 0)
+                    if options.tp == 2:
+                        host_plan = qwen4_tp2_host_plan(artifact, settings)
+                else:
+                    estimates = estimate_memory(artifact, options)
+            except (OSError, ValueError, KeyError) as exc:
+                estimate_error = str(exc)
         gpu_error = ''
         try:
             gpus = {gpu: asdict(memory) for gpu, memory in query_gpu_memory().items()}
@@ -285,7 +306,7 @@ class Launcher:
             gpus, gpu_error = {}, str(error)
         return {'estimated': [asdict(estimate) | {'low': estimate.low, 'high': estimate.high}
                               for estimate in estimates], 'gpus': gpus, 'gpu_error': gpu_error,
-                'ram_kv_cap': cap, 'estimate_supported': not qwen4}
+                'host_plan': host_plan, 'ram_kv_cap': cap, 'ram_auto': dynamic and value('ram_kv'), 'context_auto': dynamic and not value('ram_kv'), 'estimate_error': estimate_error}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -322,7 +343,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': 'Invalid host'}, 403)
             return
         path = urlsplit(self.path).path
-        files = {'/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
+        files = {'/firefly.svg': ('firefly.svg', 'image/svg+xml'),
+                 '/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
                  '/app.js': ('app.js', 'text/javascript')}
         if path in files:
             name, mime = files[path]
@@ -336,7 +358,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json({'token': app.token, 'defaults': app.defaults, 'profiles': profiles,
                            'hardware_profiles': {key: profile[0] for key, profile in HARDWARE_PROFILES.items()},
                            'df2_profiles': QWEN4_DF2_PROFILES, 'recommended': QWEN4_RECOMMENDED,
-                           'active': active, 'workspace': str(app.repo)})
+                           'managed_35b': os.environ.get('NINFER_35B_MANAGED_BINARY') == '1',
+                           'live_fields': LIVE_FIELDS, 'active': active, 'workspace': str(app.repo)})
             except (OSError, ValueError) as error:
                 self.json({'error': str(error)}, 400)
         elif path == '/api/status':
@@ -369,6 +392,16 @@ class Handler(BaseHTTPRequestHandler):
         model = body.get('model_profile', submitted.get('model_profile', '27b'))
         if type(model) is not str or model not in app.defaults:
             raise ValueError('未知模型页面')
+        if path == '/api/model-download':
+            if model != '35b':
+                raise ValueError('请在 35B 页面下载 MTP 1208')
+            if body.get('action') == 'pause':
+                app.download.cancel()
+            elif body.get('action') == 'start':
+                app.download.start(body['folder'], body['variant'], body['source'])
+            else:
+                raise ValueError('未知下载操作')
+            return app.download.status()
         if path == '/api/stop':
             with app.operations:
                 with app.lock:
@@ -377,9 +410,30 @@ class Handler(BaseHTTPRequestHandler):
                 app.stop()
             return {}
         settings = normalize(submitted, app.defaults[model])
+        if model == '35b' and os.environ.get('NINFER_35B_MANAGED_BINARY') == '1':
+            settings['binary'] = app.defaults[model]['binary']
         keys = {key: body.get(key, '') for key in ('api_key', 'vision_api_key')}
         if any(type(key) is not str for key in keys.values()):
             raise ValueError('密钥格式无效')
+        if path == '/api/apply':
+            with app.operations:
+                with app.lock:
+                    if not app.running_settings or model != app.service_profile or not app.stage.ready:
+                        raise ValueError('请等待当前服务就绪')
+                    process = app.process
+                    current = app.running_settings
+                    if any(settings[k] != current[k] for k in current if k not in LIVE_FIELDS):
+                        raise ValueError('启动参数已改变，请刷新页面或停止服务后修改')
+                    token = app.launcher_token
+                    api_key = app.running_keys['api_key']
+                    origin = app.origin
+                validate(app.repo, settings)
+                update_defaults(origin, api_key, token, settings)
+                with app.lock:
+                    if app.process is not process:
+                        raise ValueError('服务已停止')
+                    app.running_settings = settings.copy()
+                return {}
         if path in ('/api/start', '/api/restart'):
             with app.operations:
                 if path == '/api/restart':
@@ -401,24 +455,39 @@ class Handler(BaseHTTPRequestHandler):
                     app.start(settings, keys)
         elif path == '/api/command':
             command = build_command(app.repo, settings, app.monitor.path, keys)
-            return {'command': display_command(command, portable=True)}
+            return {'command': display_command(command, portable=True, settings=settings)}
         elif path == '/api/generate':
             if model == '35b':
                 profile = body['profile']
                 values = qwen4_configuration(profile)
-                artifact = os.environ.get('NINFER_35B_ARTIFACT_' + profile.upper().replace('-', '_'))
-                if artifact:
-                    values['artifact'] = artifact
-                if profile in QWEN4_DF2_PROFILES:
+                values['artifact'] = qwen4_profile_artifact(
+                    getattr(app, 'repo', Path.cwd()), profile, settings['artifact'])
+                if profile == 'computer-use':
+                    note = 'computer use · TP4 原生 MTP4 · 256K，默认关闭思考。四卡视觉保留全部视觉 token，关闭纯色区域裁减。'
+                elif profile in QWEN4_DF2_PROFILES:
                     mode = '固定 DF2-7' if values['draft_selection'] == 'fixed' else 'MTP4 + DF2-7 自适应'
                     note = (f"TP4 {mode}，{values['max_concurrency']} 路，每路 {values['max_context']} token。"
-                            "请选择含 DF2 草稿权重的 W16 模型，八路推荐 FP8 投影。仅支持 Greedy 纯文本和完整 GPU KV。")
+                            "请选择含 DF2 草稿权重的 W16 模型，八路推荐 FP8 投影。需要 Greedy 和完整 GPU KV，单路可启用图片。")
                 else:
-                    note = {'native': '已应用原生 MTP4，选择对应的 NVFP4 模型文件。',
+                    note = {'tp2-mtp4-32g': '双卡 32 GB · 1208 W8 FC32 MTP4，1M 全显存 KV，关闭 RAM-KV，开启前缀复用。',
+                            'tp2-mtp4-1m': '双卡 MTP4 · 1208 W8 FC32，1M KVMem，GPU 驻留 280K，主机归档覆盖 1M。超出预算的历史按需换入，检索可能遗漏。',
+                            'tp2-mtp4-bf16': '实验双卡 MTP4 · 1208 BF16 目标头和 W8 草稿头，使用四卡同款索引文件。1M KVMem，GPU 驻留 280K，主机归档覆盖 1M，启用 CPU 视觉和前缀复用。',
+                            'tp2-mtp3-1m': '双卡 MTP3 · 1208 W8 FC32，1M KVMem，GPU 驻留 280K，主机归档覆盖 1M。超出预算的历史按需换入，检索可能遗漏。',
+                            'tp4-mtp4-c8': '四卡 MTP4 · 1208 BF16 索引版，八路纯文本，每路 4096 tokens。',
+                            'native': '已应用原生 MTP4，选择对应的 NVFP4 模型文件。',
                             'tp2-mtp4': '已应用实验性 TP2 W16 MTP4，选择 W16 模型。可能改变输出。',
                             'tp4-mtp4': '已应用实验性 TP4 MTP4，选择 W16 或 FC32 模型文件。该配置可能改变输出。',
-                            'tp4-mtp4-frozen': '现有引擎历史数值配置。需要 BF16 目标头、FC32、内嵌搜索索引和离线控制的专用模型。',
+                            'tp4-mtp4-frozen': '建议选择 1208 索引版。需要 BF16 目标头、FC32、内嵌搜索索引和离线控制的专用模型。',
                             'tp4-adaptive-frozen': 'FC32 自适应默认用 phase，思考时使用 MTP4，正文切换 DF2。可选 phase-probe。需要内嵌 DF2。'}[profile]
+                if values['spec'] == 'mtp' or values['draft_selection'] != 'fixed':
+                    try:
+                        revision = qwen4_draft_revision(local_path(getattr(app, 'repo', Path.cwd()), values['artifact']))
+                    except (OSError, ValueError):
+                        revision = 'unknown'
+                    note += {'1208': ' 当前文件匹配 1208 草稿标记。',
+                             '1204': ' 当前文件仍为 1204，请先应用增量包。',
+                             'mixed': ' 1208 草稿的 MoE 控制数据不匹配，请重新生成。',
+                             'unknown': ' 当前文件的 MTP 版本未确认，请检查模型路径。'}[revision]
                 return {'settings': settings | values, 'note': note}
             values, note = hardware_configuration(body['profile'], app.defaults[model]['artifact'])
             return {'settings': settings | values, 'note': note}
@@ -492,6 +561,7 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            app.download.close()
             app.stop()
             app.directory.cleanup()
 

@@ -366,10 +366,11 @@ struct RecordArgs {
 };
 struct Records { RecordArgs lane[8]; };
 
+template<int T>
 __global__ void record_batch(const __grid_constant__ Records batch,float scale){
     const auto& a=batch.lane[blockIdx.y];
-    recurrent_short_body<false,8,8,true,true,true>(a.q,a.k,a.v,a.g,a.beta,a.states,nullptr,
-        a.output,8,4,8,scale,a.initial,nullptr,a.record);
+    recurrent_short_body<false,T,8,true,true,true>(a.q,a.k,a.v,a.g,a.beta,a.states,nullptr,
+        a.output,T,4,8,scale,a.initial,nullptr,a.record);
 }
 
 void launch_commit_batch(const GdnCommitBatch& lanes,const Tensor& counts,cudaStream_t stream){
@@ -393,7 +394,8 @@ void launch_record_batch(const GdnRecordBatch& lanes,float scale,cudaStream_t st
             static_cast<const float*>(a.beta.data),static_cast<const float*>(a.states.data),
             static_cast<const int*>(a.initial.data),static_cast<float*>(a.record.data),static_cast<__half*>(a.out.data)};
     }
-    record_batch<<<dim3(8,8,8),256,0,stream>>>(batch,scale);
+    if(lanes[0].v.ne[2]==5)record_batch<5><<<dim3(8,8,8),256,0,stream>>>(batch,scale);
+    else record_batch<8><<<dim3(8,8,8),256,0,stream>>>(batch,scale);
     CUDA_CHECK(cudaGetLastError());
 }
 

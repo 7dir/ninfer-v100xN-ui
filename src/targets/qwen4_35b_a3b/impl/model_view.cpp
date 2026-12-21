@@ -198,7 +198,7 @@ ModelView model_view(const ModelBindings& b,const artifact::MaterializedArtifact
             }
         }
     }
-    if(b.vision && !b.vision_on_host && rank==0)out.vision=view.vision(*b.vision);
+    if(b.vision && !b.vision_on_host && (rank==0 || b.parallel_vision))out.vision=view.vision(*b.vision);
     out.embedding=view.matrix(b.embedding,248320,2048);out.head=view.head(b.head,b.bf16_target_head?ProjectionStorage::Bf16:storage);
     if(b.head_bound_index){
         const auto& index=*b.head_bound_index;

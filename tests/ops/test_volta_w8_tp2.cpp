@@ -186,6 +186,26 @@ int check_head_batch(cudaStream_t stream,int width){
     graph.capture(stream,[&]{ops::volta_w8_head_batch(xs,w,ys,workspace,stream);});
     executable.instantiate(graph);
     int failures=0;
+    constexpr int common=4096;
+    std::array<Tensor,8> tails,outputs;
+    std::vector<int> indices;
+    for(int i=0;i<8;++i)
+        for(int j=0;j<(i+1)*32;++j)
+            indices.push_back(j%5?int(rng()%rows):-1);
+    auto selected=to_device(indices);
+    DecodeGraphDefinition proposals;
+    DecodeGraphExecutable proposal_replay;
+    if(width==8){
+        int offset=0;
+        for(int i=0;i<8;++i){
+            const int n=(i+1)*32;
+            tails[i]=Tensor(static_cast<int*>(selected.p)+offset,DType::I32,{n});
+            outputs[i]=Tensor(ys[i].data,DType::BF16,{common+n});
+            offset+=n;
+        }
+        proposals.capture(stream,[&]{ops::volta_w8_proposal_heads(xs[0],w,common,tails,outputs,workspace,stream);});
+        proposal_replay.instantiate(proposals);
+    }
     std::vector<float> carrier(hidden*8*width);
     for(int replay=0;replay<2;++replay){
         fill_uniform(carrier,93+replay,-.75F,.75F);
@@ -200,31 +220,48 @@ int check_head_batch(cudaStream_t stream,int width){
             failures+=verify_exact("TP4 vocabulary all logits",from_device<std::uint16_t>(ys[i].data,width*rows),
                 from_device<std::uint16_t>(ref.data,width*rows));
         }
+        if(width==8){
+            proposal_replay.launch(stream);
+            ops::volta_w8_head(xs[0],w,nullptr,ref,workspace,stream);
+            cuda_synchronize(stream);
+            const auto expected=from_device<std::uint16_t>(ref.data,width*rows);
+            int offset=0;
+            for(int i=0;i<8;++i){
+                auto begin=expected.begin()+i*rows;
+                std::vector<std::uint16_t> words(begin,begin+common);
+                for(int j=0;j<tails[i].ne[0];++j){
+                    const int id=indices[offset++];
+                    words.push_back(id<0?0xff80U:begin[id]);
+                }
+                failures+=verify_exact("packed proposal prefix and indexed tail",
+                    from_device<std::uint16_t>(outputs[i].data,words.size()),words);
+            }
+        }
     }
     return failures+scratch.verify_guards("head scratch")+output.verify_guards("head logits");
 }
 
-int check_qsa_batch(cudaStream_t stream,bool index_queries) {
+int check_qsa_batch(cudaStream_t stream,bool index_queries,int tokens=8) {
     constexpr auto layout=QuantLayout::VoltaW8N8K16;
     std::array banks{W8Bank(2048,layout,11),W8Bank(256,layout,12),
                      W8Bank(256,layout,13),W8Bank(640,layout,14)};
     std::array<const Weight*,4> weights;
     for(int b=0;b<4;++b)weights[b]=&banks[b].view;
-    constexpr int size=hidden*8;
-    DeviceBuffer input(size*16),image(size*16),output(3200*8*16),reference(3200*8*2);
+    const int size=hidden*tokens;
+    DeviceBuffer input(size*16),image(size*16),output(3200*tokens*16),reference(3200*tokens*2);
     GuardedDeviceBuffer scratch(size*2);
     WorkspaceArena workspace(DeviceSpan{scratch.data(),scratch.bytes()});
     std::array<ops::W8QsaLane,8> lanes;
     std::array<Tensor,4> expected;
     for(int i=0;i<8;++i){
         auto& lane=lanes[i];
-        lane.input=Tensor(static_cast<std::uint16_t*>(input.p)+i*size,DType::FP16,{hidden,8});
-        lane.instruction=Tensor(static_cast<std::uint16_t*>(image.p)+i*size,DType::FP16,{hidden,8});
+        lane.input=Tensor(static_cast<std::uint16_t*>(input.p)+i*size,DType::FP16,{hidden,tokens});
+        lane.instruction=Tensor(static_cast<std::uint16_t*>(image.p)+i*size,DType::FP16,{hidden,tokens});
         int offset=0;
         for(int b=0;b<4;++b){
-            lane.output[b]=Tensor(static_cast<std::uint16_t*>(output.p)+i*3200*8+offset,DType::FP16,{banks[b].rows,8});
-            expected[b]=Tensor(static_cast<std::uint16_t*>(reference.p)+offset,DType::FP16,{banks[b].rows,8});
-            offset+=banks[b].rows*8;
+            lane.output[b]=Tensor(static_cast<std::uint16_t*>(output.p)+i*3200*tokens+offset,DType::FP16,{banks[b].rows,tokens});
+            expected[b]=Tensor(static_cast<std::uint16_t*>(reference.p)+offset,DType::FP16,{banks[b].rows,tokens});
+            offset+=banks[b].rows*tokens;
         }
     }
     DecodeGraphDefinition graph;
@@ -240,15 +277,15 @@ int check_qsa_batch(cudaStream_t stream,bool index_queries) {
             words[i/8*8+(i%4)*2+(i/4)%2]=a16_bits(carrier[i]*256.F,true);
         image.copy_from_host(words.data(),words.size()*2);
         finish_fixture_uploads();
-        CUDA_CHECK(cudaMemsetAsync(output.p,0xff,3200*8*16,stream));
-        CUDA_CHECK(cudaMemsetAsync(reference.p,0xff,3200*8*2,stream));
+        CUDA_CHECK(cudaMemsetAsync(output.p,0xff,3200*tokens*16,stream));
+        CUDA_CHECK(cudaMemsetAsync(reference.p,0xff,3200*tokens*2,stream));
         executable.launch(stream);
         for(const auto& lane:lanes){
             ops::volta_w8_qsa_projection(lane.input,weights,expected,workspace,stream,index_queries);
             cuda_synchronize(stream);
             failures+=verify_exact("C8 QSA all projection words",
-                from_device<std::uint16_t>(lane.output[0].data,3200*8),
-                from_device<std::uint16_t>(reference.p,3200*8));
+                from_device<std::uint16_t>(lane.output[0].data,3200*tokens),
+                from_device<std::uint16_t>(reference.p,3200*tokens));
         }
     }
     return failures+scratch.verify_guards("C8 QSA reference");
@@ -490,7 +527,7 @@ int check_gdn(const W8Bank& qkv, const W8Bank& z, bool snapshot, cudaStream_t st
     const bool prepared=value_heads==8 && snapshot && qkv.view.layout==QuantLayout::VoltaW8N8K16 && (tokens==4 || tokens==5 || tokens==7 || tokens==8);
     GuardedDeviceBuffer instruction_storage(hidden*tokens*2);
     const Tensor instruction=prepared?Tensor(instruction_storage.data(),DType::FP16,{hidden,tokens}):Tensor{};
-    const bool batch=prepared && tokens==8;
+    const bool batch=prepared && (tokens==5 || tokens==8);
     const std::size_t state_bytes=state_storage.bytes();
     std::size_t stride=state_bytes;
     for(const auto& buffer:output_storage)stride+=buffer.bytes();
@@ -650,6 +687,7 @@ int main() {
     int failures = 0;
     for(int width:{7,8})failures+=check_head_batch(device.stream,width);
     for(bool index_queries:{true,false})failures+=check_qsa_batch(device.stream,index_queries);
+    failures+=check_qsa_batch(device.stream,false,5);
     failures+=check_mtp_pair(device.stream);
     for (const auto layout : {ninfer::QuantLayout::VoltaW8RowK8, ninfer::QuantLayout::VoltaW8N8K16}) {
         failures += check_tp4_wide_output(layout,device.stream);

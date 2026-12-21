@@ -3,6 +3,10 @@
 #include "ninfer/ops/allreduce.h"
 #include "ops/op_tester.h"
 
+#include "core/arena.h"
+#include <bit>
+#include <numeric>
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <limits>
@@ -28,6 +32,68 @@ struct RankStorage {
     GuardedDeviceBuffer mail{width*2*2*sizeof(std::uint64_t)};
     GuardedDeviceBuffer epoch{sizeof(unsigned)};
 };
+}
+
+int test_fused_tp2(const ExecutionContext& execution,const ops::PeerEvents& events,
+                   const std::array<Tensor,2>& mail,const std::array<Tensor,2>& epoch){
+    constexpr int size=8192;
+    CUDA_CHECK(cudaSetDevice(0));
+    std::vector<int> ids(2*size);
+    std::iota(ids.begin(),ids.end(),0);
+    const auto mapping=to_device(ids);
+    Tensor map(mapping.p,DType::I32,{2*size});
+    PinnedHostBuffer publication(sizeof(unsigned),true);
+    auto* host=std::construct_at(static_cast<unsigned*>(publication.data()),0U);
+    void* device=nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&device,host,0));
+    auto counter=to_device(std::vector<unsigned>{0});
+    std::array<DeviceBuffer,2> input,result,context,counts;
+    std::array<Tensor,2> logits,winners;
+    std::array<ops::ProposalRerankShard,2> rerank;
+    for(int r=0;r<2;++r){
+        CUDA_CHECK(cudaSetDevice(r));
+        input[r]=DeviceBuffer(size*2);
+        result[r]=DeviceBuffer(4);
+        // Suffix 2,3 has one previous continuation, token 17.
+        context[r]=to_device(std::vector<int>{2,3,17,2,0,4,3});
+        std::vector<int> frequencies(2*size,0);
+        frequencies[17]=1;
+        counts[r]=to_device(frequencies);
+        logits[r]=Tensor(input[r].p,DType::BF16,{size});
+        winners[r]=Tensor(result[r].p,DType::I32,{1});
+        auto* ptr=static_cast<int*>(context[r].p);
+        rerank[r]={Tensor(ptr,DType::I32,{5}),Tensor(counts[r].p,DType::I32,{2*size}),
+            Tensor(ptr+5,DType::I32,{1}),Tensor(ptr+6,DType::I32,{1}),{},{}};
+    }
+    int failures=0;
+    unsigned round=0;
+    for(int i=0;i<12;++i){
+        const bool publish=i%3!=0;
+        const bool boost=i%4==0;
+        const int score=i%4==1?5:i%4==2?2:3;
+        for(int r=0;r<2;++r){
+            CUDA_CHECK(cudaSetDevice(r));
+            std::vector<std::uint16_t> values(size,0);
+            values[17]=std::bit_cast<unsigned>(float(r?score:2))>>16;
+            input[r].copy_from_host(values.data(),values.size()*2);
+        }
+        ops::fused_rerank_proposal(logits,map,rerank,boost?4.F:0.F,winners,mail,epoch,1.8125F,
+            publish?ops::Mtp4WidthPublication{static_cast<unsigned*>(counter.p),static_cast<unsigned*>(device)}:
+                ops::Mtp4WidthPublication{},execution,events);
+        for(int r=0;r<2;++r){
+            CUDA_CHECK(cudaSetDevice(r));
+            CUDA_CHECK(cudaStreamSynchronize(execution.dev[r]->stream));
+            const int expected=boost || score==2?17:size+17;
+            failures+=from_device<int>(result[r].p,1)[0]!=expected;
+            failures+=from_device<unsigned>(epoch[r].data,1)[0]!=unsigned((i+1)%2);
+            for(auto word:from_device<std::uint64_t>(mail[r].data,width*2*2))
+                failures+=word!=~std::uint64_t{0};
+        }
+        // Boosted logit = 2+4*log(1+1/sqrt(2)), so its margin over 3 is below threshold.
+        if(publish)failures+=std::atomic_ref<unsigned>(*host).load()!=((++round<<1)|unsigned(score==5));
+    }
+    std::cout<<(failures?"FAIL":"PASS")<<" TP2 fused proposal, mapped winner and MTP4 width\n";
+    return failures;
 }
 
 int main() {
@@ -60,6 +126,7 @@ int main() {
         captures[rank]={local.device,local.stream,&definitions[rank]};
         CUDA_CHECK(cudaDeviceSynchronize());
     }
+    if(test_fused_tp2(execution,events,mail,epoch))return 1;
     const auto body=[&] {
         for(std::size_t phase=0;phase<widths.size();++phase){
             const int columns=widths[phase];

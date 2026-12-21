@@ -207,7 +207,6 @@ __device__ __forceinline__ uint16_t escape_sentinel_u16_1hop(uint16_t bits) {
 #define OPT_SINGLE_BASE_ONLY 0
 #define OPT_OPROJ_SINGLE_LOOP 0
 #define OPT_OH2_REG 0
-#define OPT_FLOAT2_SMEM_ST 0
 #define OPT_FAST_S5C_SIGM 0
 #define OPT_FAST_S4_SIGM 0
 
@@ -227,13 +226,21 @@ __device__ __forceinline__ void st_res_half(half* p, half h) {
   asm volatile("st.global.cs.u16 [%0], %1;" ::"l"(p), "h"(v) : "memory");
 }
 
+template<int Rows>
+__device__ __forceinline__ uint4 load_weight(const uint4* p) {
+  // All five T5 tiles consume the same immutable layer weights.
+  if constexpr (Rows == 5) return __ldg(p);
+  return ldcsv(p);
+}
+
+template<int Rows>
 __device__ __forceinline__ void load_w4_rot(uint4* wreg, const uint4* wp,
                                             int rot) {
   (void)rot;
-  wreg[0] = ldcsv(wp + 0 * 32);
-  wreg[1] = ldcsv(wp + 1 * 32);
-  wreg[2] = ldcsv(wp + 2 * 32);
-  wreg[3] = ldcsv(wp + 3 * 32);
+  wreg[0] = load_weight<Rows>(wp + 0 * 32);
+  wreg[1] = load_weight<Rows>(wp + 1 * 32);
+  wreg[2] = load_weight<Rows>(wp + 2 * 32);
+  wreg[3] = load_weight<Rows>(wp + 3 * 32);
 }
 
 __device__ __forceinline__ float fast_rsqrtf(float x) {
@@ -263,8 +270,8 @@ __device__ __forceinline__ int inj_off_u4(int rk_slot) {
 // The W16 profile instantiates the rank-local and fused W8 producer modes.
 // Keep the upstream launch argument layout and runtime operand parameters to
 // retain the qualified SM70 instruction scheduling and floating-point order.
-template <int QPN8_MODE, bool PROF, bool FP16_W, bool PrepareInstruction, bool Batched>
-__device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
+template <int QPN8_MODE, bool PROF, bool FP16_W, bool PrepareInstruction, int BatchRows>
+__device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i, const Args1Hop* lanes=nullptr, int tile=0) {
   static_assert(QPN8_MODE==0 || QPN8_MODE==1);
   static_assert(FP16_W && !PROF);
   constexpr int HD_T = 2048;
@@ -275,17 +282,25 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
   constexpr size_t AR_PAGE_U4 = 4u * NC_T * 32u;
   constexpr size_t LORA_PAGE_U4 = 512u;  // 8192 B/page * 4 = 32768 B (exact!)
   constexpr size_t HB_PAGE_U4 = 4u * NC_T * 8u;
-#if OPT_FLOAT2_SMEM_ST
-  constexpr int RED_LD = 34;
-#else
-  constexpr int RED_LD = 33;
-#endif
+  constexpr int RED_LD = BatchRows==5?34:33;
 
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   uint64_t pt0 = 0, pt1 = 0, pt2 = 0, pt3 = 0, pt4 = 0, pt5 = 0, pt6 = 0;
   if constexpr (PROF) {
     if (i == 0 && t == 0) pt0 = gtime_ns_1hop();
   }
+  constexpr bool Batched=BatchRows!=0;
+  // Five rows per request fill five complete eight-row MMA tiles.
+  // Only the data addresses cross lane boundaries. One tile owns one
+  // packet ring, sequence and barrier set on all four ranks.
+  const auto arg=[&](int r)->const Args1Hop& {
+    if constexpr(BatchRows==5)return lanes[(tile*8+r)/5];
+    else return a;
+  };
+  const auto local=[&](int r){
+    if constexpr(BatchRows==5)return (tile*8+r)%5;
+    else return r;
+  };
   const int M = Batched ? 8 : a.M, rk = a.rank, p1 = rk ^ 1, p2 = rk ^ 2, p3 = rk ^ 3;
   const int r8 = (lane & 3) + ((lane & 16) ? 4 : 0), quad = (lane >> 2) & 3;
   const int c0 = quad * 8 + ((lane >> 1) & 1) * 2;
@@ -302,9 +317,9 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         const uint4* const wp =
             a.wd_q8 + static_cast<size_t>(i * 8 + dw) * 4 * 32 + lane;
 #if OPT_WD_WU_HBM_STAGGER == 2
-        load_w4_rot(wreg, wp, i + dw);
+        load_w4_rot<BatchRows>(wreg, wp, i + dw);
 #else
-        load_w4_rot(wreg, wp, i);
+        load_w4_rot<BatchRows>(wreg, wp, i);
 #endif
         if (i == 0 || i == NC_T - 1) {
           const char* const up_pf = reinterpret_cast<const char*>(
@@ -380,9 +395,9 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
 #if OPT_OPROJ_SINGLE_LOOP
     {
       const half* const ox_row =
-          (r8 < M) ? (a.ox + static_cast<size_t>(r8) * a.oldx) : nullptr;
-      uint4 p0 = __ldcs(code_ptr + static_cast<size_t>(g_base + 0) * 32);
-      uint4 p1_c = __ldcs(code_ptr + static_cast<size_t>(g_base + 1) * 32);
+          (r8 < M) ? (arg(r8).ox + static_cast<size_t>(local(r8)) * a.oldx) : nullptr;
+      uint4 p0 = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + 0) * 32);
+      uint4 p1_c = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + 1) * 32);
       uint4 a01_0 = make_uint4(0u, 0u, 0u, 0u),
             a23_0 = make_uint4(0u, 0u, 0u, 0u);
       uint4 a01_1 = make_uint4(0u, 0u, 0u, 0u),
@@ -406,7 +421,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         uint4 na01 = make_uint4(0u, 0u, 0u, 0u),
               na23 = make_uint4(0u, 0u, 0u, 0u);
         if (step < 2) {
-          pnxt = __ldcs(code_ptr + static_cast<size_t>(g_base + step + 2) * 32);
+          pnxt = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + step + 2) * 32);
           if (ox_row) {
             na01 = __ldg(reinterpret_cast<const uint4*>(
                 ox_row + (g_base + step + 2) * 16));
@@ -447,7 +462,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
     }
 #else
     if (M == 8) {
-      const half* const ox_row = a.ox + static_cast<size_t>(r8) * a.oldx;
+      const half* const ox_row = arg(r8).ox + static_cast<size_t>(local(r8)) * a.oldx;
   #if OPT_OPROJ_HBM_STAGGER == 1
       const int s_rot = i & 3;
       const int st0 = s_rot;
@@ -463,8 +478,8 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
   #else
       constexpr int st0 = 0, st1 = 1, st2 = 2, st3 = 3;
   #endif
-      uint4 p0 = __ldcs(code_ptr + static_cast<size_t>(g_base + st0) * 32);
-      uint4 p1_c = __ldcs(code_ptr + static_cast<size_t>(g_base + st1) * 32);
+      uint4 p0 = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + st0) * 32);
+      uint4 p1_c = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + st1) * 32);
       uint4 a01_0 =
           __ldg(reinterpret_cast<const uint4*>(ox_row + (g_base + st0) * 16));
       uint4 a23_0 = __ldg(
@@ -483,7 +498,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         uint4 na23 = make_uint4(0u, 0u, 0u, 0u);
         if (step < 2) {
           const int sn = (step == 0) ? st2 : st3;
-          pnxt = __ldcs(code_ptr + static_cast<size_t>(g_base + sn) * 32);
+          pnxt = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + sn) * 32);
           na01 = __ldg(
               reinterpret_cast<const uint4*>(ox_row + (g_base + sn) * 16));
           na23 = __ldg(
@@ -521,7 +536,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
       }
     } else {
       const half* const ox_row =
-          (r8 < M) ? (a.ox + static_cast<size_t>(r8) * a.oldx) : nullptr;
+          (r8 < M) ? (arg(r8).ox + static_cast<size_t>(local(r8)) * a.oldx) : nullptr;
   #if OPT_OPROJ_HBM_STAGGER == 1
       const int s_rot = i & 3;
       const int st0 = s_rot, st1 = (s_rot + 1) & 3, st2 = (s_rot + 2) & 3,
@@ -533,8 +548,8 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
   #else
       constexpr int st0 = 0, st1 = 1, st2 = 2, st3 = 3;
   #endif
-      uint4 p0 = __ldcs(code_ptr + static_cast<size_t>(g_base + st0) * 32);
-      uint4 p1_c = __ldcs(code_ptr + static_cast<size_t>(g_base + st1) * 32);
+      uint4 p0 = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + st0) * 32);
+      uint4 p1_c = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + st1) * 32);
       uint4 a01_0 = make_uint4(0u, 0u, 0u, 0u),
             a23_0 = make_uint4(0u, 0u, 0u, 0u);
       uint4 a01_1 = make_uint4(0u, 0u, 0u, 0u),
@@ -559,7 +574,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
               na23 = make_uint4(0u, 0u, 0u, 0u);
         if (step < 2) {
           const int sn = (step == 0) ? st2 : st3;
-          pnxt = __ldcs(code_ptr + static_cast<size_t>(g_base + sn) * 32);
+          pnxt = load_weight<BatchRows>(code_ptr + static_cast<size_t>(g_base + sn) * 32);
           if (ox_row) {
             na01 = __ldg(
                 reinterpret_cast<const uint4*>(ox_row + (g_base + sn) * 16));
@@ -613,8 +628,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
 #endif
     page4 = tag & 3u;
     clr_page4 = (tag + 2u) & 3u;
-#if OPT_FLOAT2_SMEM_ST
-    {
+    if constexpr (BatchRows == 5) {
       const int rw_ev = ((lane & 16) ? 4 : 0) | (lane & 1);
       const int rw_od = rw_ev | 2;
       const int c_lo = quad * 8 + ((lane >> 1) & 1) * 2;
@@ -626,15 +640,14 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
           make_float2(acc[4], acc[5]);
       *reinterpret_cast<float2*>(&sh.o_part[warp][rw_od][c_lo + 4]) =
           make_float2(acc[6], acc[7]);
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int out_row = (e & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int out_col = (e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2);
+        sh.o_part[warp][out_row][quad * 8 + out_col] = acc[e];
+      }
     }
-#else
-  #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      const int out_row = (e & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-      const int out_col = (e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2);
-      sh.o_part[warp][out_row][quad * 8 + out_col] = acc[e];
-    }
-#endif
 #if OPT_M1_EARLY_WD_BEFORE_SYNC
     if (warp >= 8) {
       const int dw = warp - 8;
@@ -642,9 +655,9 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         const uint4* const wp =
             a.wd_q8 + static_cast<size_t>(i * 8 + dw) * 4 * 32 + lane;
   #if OPT_WD_WU_HBM_STAGGER == 2
-        load_w4_rot(wreg, wp, i + dw);
+        load_w4_rot<BatchRows>(wreg, wp, i + dw);
   #else
-        load_w4_rot(wreg, wp, i);
+        load_w4_rot<BatchRows>(wreg, wp, i);
   #endif
         if (i == 0 || i == NC_T - 1) {
           const char* const up_pf = reinterpret_cast<const char*>(
@@ -704,7 +717,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
     if (warp < 8) {
       uint16_t loc_bits = 0u;
       if (act) {
-        half loc_h = a.p0 ? __ldg(a.p0 + row * HD_T + col) : __float2half_rn(0.f);
+        half loc_h = a.p0 ? __ldg(arg(row).p0 + local(row) * HD_T + col) : __float2half_rn(0.f);
         if (a.p1) {
           loc_h = __float2half_rn(
               fminf(fmaxf(__half2float(loc_h) +
@@ -772,35 +785,35 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         __ldg(inj_w_base + static_cast<size_t>(i * 4 + (warp & 3)) * 32 + lane);
     if (act) {
       if constexpr (QPN8_MODE == 3) {
-        p0_h = __ldg(a.p0 + row * HD_T + col);
+        p0_h = __ldg(arg(row).p0 + local(row) * HD_T + col);
       }
-      inj_raw = __ldg(reinterpret_cast<const uint2*>(a.inj + row * 4));
+      inj_raw = __ldg(reinterpret_cast<const uint2*>(arg(row).inj + local(row) * 4));
 #if OPT_WD_WU_HBM_STAGGER
       const bool flip_r =
           ((OPT_WD_WU_HBM_STAGGER == 2 ? (i + row) : i) & 1) != 0;
       if (flip_r) {
-        resv[1] = ld_res_half(a.res + row * KD_T + 1 * HD_T + col);
+        resv[1] = ld_res_half(arg(row).res + local(row) * KD_T + 1 * HD_T + col);
         nwv[1] = __ldg(a.nw + (a.nw_full ? 1 * HD_T + col : col));
-        resv[3] = ld_res_half(a.res + row * KD_T + 3 * HD_T + col);
+        resv[3] = ld_res_half(arg(row).res + local(row) * KD_T + 3 * HD_T + col);
         nwv[3] = __ldg(a.nw + (a.nw_full ? 3 * HD_T + col : col));
-        resv[0] = ld_res_half(a.res + row * KD_T + 0 * HD_T + col);
+        resv[0] = ld_res_half(arg(row).res + local(row) * KD_T + 0 * HD_T + col);
         nwv[0] = __ldg(a.nw + (a.nw_full ? 0 * HD_T + col : col));
-        resv[2] = ld_res_half(a.res + row * KD_T + 2 * HD_T + col);
+        resv[2] = ld_res_half(arg(row).res + local(row) * KD_T + 2 * HD_T + col);
         nwv[2] = __ldg(a.nw + (a.nw_full ? 2 * HD_T + col : col));
       } else {
-        resv[0] = ld_res_half(a.res + row * KD_T + 0 * HD_T + col);
+        resv[0] = ld_res_half(arg(row).res + local(row) * KD_T + 0 * HD_T + col);
         nwv[0] = __ldg(a.nw + (a.nw_full ? 0 * HD_T + col : col));
-        resv[2] = ld_res_half(a.res + row * KD_T + 2 * HD_T + col);
+        resv[2] = ld_res_half(arg(row).res + local(row) * KD_T + 2 * HD_T + col);
         nwv[2] = __ldg(a.nw + (a.nw_full ? 2 * HD_T + col : col));
-        resv[1] = ld_res_half(a.res + row * KD_T + 1 * HD_T + col);
+        resv[1] = ld_res_half(arg(row).res + local(row) * KD_T + 1 * HD_T + col);
         nwv[1] = __ldg(a.nw + (a.nw_full ? 1 * HD_T + col : col));
-        resv[3] = ld_res_half(a.res + row * KD_T + 3 * HD_T + col);
+        resv[3] = ld_res_half(arg(row).res + local(row) * KD_T + 3 * HD_T + col);
         nwv[3] = __ldg(a.nw + (a.nw_full ? 3 * HD_T + col : col));
       }
 #else
   #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        resv[b] = ld_res_half(a.res + row * KD_T + b * HD_T + col);
+        resv[b] = ld_res_half(arg(row).res + local(row) * KD_T + b * HD_T + col);
         nwv[b] = __ldg(a.nw + (a.nw_full ? b * HD_T + col : col));
       }
 #endif
@@ -815,9 +828,9 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         const uint4* const wp =
             a.wd_q8 + static_cast<size_t>(i * 8 + dw) * 4 * 32 + lane;
   #if OPT_WD_WU_HBM_STAGGER == 2
-        load_w4_rot(wreg, wp, i + dw);
+        load_w4_rot<BatchRows>(wreg, wp, i + dw);
   #else
-        load_w4_rot(wreg, wp, i);
+        load_w4_rot<BatchRows>(wreg, wp, i);
   #endif
         if (i == 0 || i == NC_T - 1) {
           const char* const up_pf = reinterpret_cast<const char*>(
@@ -1188,9 +1201,9 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
       const uint4* const up =
           a.wu_q8 + static_cast<size_t>(i * 8 + wu_idx) * 4 * 32 + lane;
 #if OPT_WD_WU_HBM_STAGGER == 2
-      load_w4_rot(wreg, up, i + wu_idx);
+      load_w4_rot<BatchRows>(wreg, up, i + wu_idx);
 #else
-      load_w4_rot(wreg, up, i);
+      load_w4_rot<BatchRows>(wreg, up, i);
 #endif
     } else {
       const int uw = wu_idx >> 1;
@@ -1232,9 +1245,9 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         const uint4* const up =
             a.wu_q8 + static_cast<size_t>(wu_idx) * 4 * 32 + lane;
 #if OPT_WD_WU_HBM_STAGGER == 2
-        load_w4_rot(wreg, up, wu_idx);
+        load_w4_rot<BatchRows>(wreg, up, wu_idx);
 #else
-        load_w4_rot(wreg, up, 0);
+        load_w4_rot<BatchRows>(wreg, up, 0);
 #endif
       } else {
         const int uw = wu_idx >> 1;
@@ -1309,13 +1322,13 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
             xv_reg[b] = __half2float(__float2half_rn(y));
           }
         }
-        st_res_half(a.res_out + row * KD_T + 0 * HD_T + col,
+        st_res_half(arg(row).res_out + local(row) * KD_T + 0 * HD_T + col,
                     __low2half(o_h2[0]));
-        st_res_half(a.res_out + row * KD_T + 1 * HD_T + col,
+        st_res_half(arg(row).res_out + local(row) * KD_T + 1 * HD_T + col,
                     __high2half(o_h2[0]));
-        st_res_half(a.res_out + row * KD_T + 2 * HD_T + col,
+        st_res_half(arg(row).res_out + local(row) * KD_T + 2 * HD_T + col,
                     __low2half(o_h2[1]));
-        st_res_half(a.res_out + row * KD_T + 3 * HD_T + col,
+        st_res_half(arg(row).res_out + local(row) * KD_T + 3 * HD_T + col,
                     __high2half(o_h2[1]));
 #else
         if ((lane >> 3) == rk) {
@@ -1328,7 +1341,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         }
   #pragma unroll
         for (int b = 0; b < 4; ++b) {
-          st_res_half(a.res_out + row * KD_T + b * HD_T + col,
+          st_res_half(arg(row).res_out + local(row) * KD_T + b * HD_T + col,
                       __float2half_rn(o[b]));
         }
 #endif
@@ -1419,8 +1432,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
         mma(acc, x1.x, x1.y, w1.x, w1.y);
         mma(acc, x1.z, x1.w, w1.z, w1.w);
       }
-#if OPT_FLOAT2_SMEM_ST
-      {
+      if constexpr (BatchRows == 5) {
         const int rw_ev = ((lane & 16) ? 4 : 0) | (lane & 1);
         const int rw_od = rw_ev | 2;
         const int c_lo = quad * 8 + ((lane >> 1) & 1) * 2;
@@ -1432,15 +1444,14 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
             make_float2(acc[4], acc[5]);
         *reinterpret_cast<float2*>(&sh.st5.red[wu_idx][rw_od][c_lo + 4]) =
             make_float2(acc[6], acc[7]);
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int rw = (e & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+          const int hh = (e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2);
+          sh.st5.red[wu_idx][rw][quad * 8 + hh] = acc[e];
+        }
       }
-#else
-  #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int rw = (e & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-        const int hh = (e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2);
-        sh.st5.red[wu_idx][rw][quad * 8 + hh] = acc[e];
-      }
-#endif
     } else {
 #pragma unroll
       for (int s = 0; s < 2; ++s) {
@@ -1461,8 +1472,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
       const float sc1 = __shfl_sync(0xffffffffu, sc_f, c0 + 1);
       const float sc2 = __shfl_sync(0xffffffffu, sc_f, c0 + 4);
       const float sc3 = __shfl_sync(0xffffffffu, sc_f, c0 + 5);
-#if OPT_FLOAT2_SMEM_ST
-      {
+      if constexpr (BatchRows == 5) {
         const int rw_ev = ((lane & 16) ? 4 : 0) | (lane & 1);
         const int rw_od = rw_ev | 2;
         const int c_lo = quad * 8 + ((lane >> 1) & 1) * 2;
@@ -1474,17 +1484,16 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
             make_float2(acc[4] * sc2, acc[5] * sc3);
         *reinterpret_cast<float2*>(&sh.st5.red[wu_idx][rw_od][c_lo + 4]) =
             make_float2(acc[6] * sc2, acc[7] * sc3);
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int rw = (e & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+          const int hh = (e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2);
+          const float sc_e =
+              (e & 4) ? ((e & 1) ? sc3 : sc2) : ((e & 1) ? sc1 : sc0);
+          sh.st5.red[wu_idx][rw][quad * 8 + hh] = acc[e] * sc_e;
+        }
       }
-#else
-  #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int rw = (e & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-        const int hh = (e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2);
-        const float sc_e =
-            (e & 4) ? ((e & 1) ? sc3 : sc2) : ((e & 1) ? sc1 : sc0);
-        sh.st5.red[wu_idx][rw][quad * 8 + hh] = acc[e] * sc_e;
-      }
-#endif
     }
   } else if (i == 0 && act) {
     if ((lane >> 3) == rk) {
@@ -1538,7 +1547,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
     if ((lane >> 3) == rk) {
       const half out_h = __float2half_rn(mixed * 0.25f);
       if constexpr (Batched && PrepareInstruction) own[row][h8] = __half_as_ushort(out_h);
-      a.blk_out[row * HD_T + col] = out_h;
+      arg(row).blk_out[local(row) * HD_T + col] = out_h;
       sh.st5.s_hb[row][h8] = escape_sentinel_u16_1hop(__half_as_ushort(out_h));
     }
   }
@@ -1552,14 +1561,14 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
   }
   if (i == 0 && act) {
 #if OPT_OH2_REG
-    st_res_half(a.res_out + row * KD_T + 0 * HD_T + col, __low2half(o_h2[0]));
-    st_res_half(a.res_out + row * KD_T + 1 * HD_T + col, __high2half(o_h2[0]));
-    st_res_half(a.res_out + row * KD_T + 2 * HD_T + col, __low2half(o_h2[1]));
-    st_res_half(a.res_out + row * KD_T + 3 * HD_T + col, __high2half(o_h2[1]));
+    st_res_half(arg(row).res_out + local(row) * KD_T + 0 * HD_T + col, __low2half(o_h2[0]));
+    st_res_half(arg(row).res_out + local(row) * KD_T + 1 * HD_T + col, __high2half(o_h2[0]));
+    st_res_half(arg(row).res_out + local(row) * KD_T + 2 * HD_T + col, __low2half(o_h2[1]));
+    st_res_half(arg(row).res_out + local(row) * KD_T + 3 * HD_T + col, __high2half(o_h2[1]));
 #else
   #pragma unroll
     for (int b = 0; b < 4; ++b) {
-      st_res_half(a.res_out + row * KD_T + b * HD_T + col,
+      st_res_half(arg(row).res_out + local(row) * KD_T + b * HD_T + col,
                   __float2half_rn(o[b]));
     }
 #endif
@@ -1595,7 +1604,7 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
     if (lane < M * 4) {
       const int r_i = lane >> 2;
       const int c_i = lane & 3;
-      a.inj_out[r_i * 4 + c_i] = __ushort_as_half(s_inj_all[c_i][r_i]);
+      arg(r_i).inj_out[local(r_i) * 4 + c_i] = __ushort_as_half(s_inj_all[c_i][r_i]);
     }
   } else if (warp == 15) {
     uint4* const lora_clr =
@@ -1624,18 +1633,18 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
       if (((++iter & 0xffffu) == 0u) && (clock64() - start > 4000000000LL))
         __trap();
     } while (has_sentinel_u4_1hop(pv));
-    const int index = lane * (HD_T / 8) + 4 * i + src_rk;
-    reinterpret_cast<uint4*>(a.blk_out)[index] = pv;
+    const int index = local(lane) * (HD_T / 8) + 4 * i + src_rk;
+    reinterpret_cast<uint4*>(arg(lane).blk_out)[index] = pv;
     if constexpr (PrepareInstruction) {
-      a.instruction_image[index] = ninfer::ops::detail::volta_scaled_fp16_pack8(pv);
+      arg(lane).instruction_image[index] = ninfer::ops::detail::volta_scaled_fp16_pack8(pv);
     }
   }
 
   if constexpr (PrepareInstruction) {
     if (warp == 3 && lane < M) {
-      const int index = lane * (HD_T / 8) + 4 * i + rk;
+      const int index = local(lane) * (HD_T / 8) + 4 * i + rk;
       const auto* mixed = reinterpret_cast<const uint4*>(a.blk_out);
-      a.instruction_image[index] = ninfer::ops::detail::volta_scaled_fp16_pack8(Batched ? reinterpret_cast<const uint4*>(own)[lane] : mixed[index]);
+      arg(lane).instruction_image[index] = ninfer::ops::detail::volta_scaled_fp16_pack8(Batched ? reinterpret_cast<const uint4*>(own)[lane] : mixed[index]);
     }
   }
 
@@ -1668,16 +1677,16 @@ __device__ __forceinline__ void mix_lane(const Args1Hop& a, const int i) {
 template <int QPN8_MODE, bool PROF, bool FP16_W, bool PrepareInstruction = false>
 __global__ __launch_bounds__(512,
                              1) void hcx_kernel_h2048_m8_1hop_w16(Args1Hop a) {
-    mix_lane<QPN8_MODE,PROF,FP16_W,PrepareInstruction,false>(a,blockIdx.x);
+    mix_lane<QPN8_MODE,PROF,FP16_W,PrepareInstruction,0>(a,blockIdx.x);
 }
 
-struct Lanes { Args1Hop lane[8]; };
-template<int Projection,bool Prepare>
+struct Lanes { Args1Hop lane[8]; int tiles; };
+template<int Projection,bool Prepare,int Rows>
 __global__ __launch_bounds__(512,2) void mix_lanes(const __grid_constant__ Lanes args){
     // Each 64-CTA plane uses separate rank-local counters and peer rings.
 #pragma unroll 1
-    for(int i=blockIdx.x;i<8;i+=2){
-        mix_lane<Projection,false,true,Prepare,true>(args.lane[i],blockIdx.y);
+    for(int i=blockIdx.x;i<(Rows==5?5:args.tiles);i+=2){
+        mix_lane<Projection,false,true,Prepare,Rows>(args.lane[i],blockIdx.y,args.lane,i);
         __syncthreads();
     }
 }
@@ -1759,7 +1768,8 @@ void require_gated_residual_w16_tp4(const ExecutionContext& execution) {
             hcx::hcx_kernel_h2048_m8_1hop_w16<0,false,true,true>,512,0));
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_prepared_projection,
             hcx::hcx_kernel_h2048_m8_1hop_w16<1,false,true,true>,512,0));
-        for(auto kernel:{hcx::mix_lanes<0,false>,hcx::mix_lanes<0,true>,hcx::mix_lanes<1,false>}){
+        for(auto kernel:{hcx::mix_lanes<0,false,8>,hcx::mix_lanes<0,true,8>,hcx::mix_lanes<1,false,8>,
+                         hcx::mix_lanes<0,false,5>,hcx::mix_lanes<0,true,5>,hcx::mix_lanes<1,false,5>}){
             int resident=0;
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,kernel,512,0));
             if(device.props.multiProcessorCount*resident<128)
@@ -1842,25 +1852,37 @@ static hcx::Args1Hop make_args(const std::array<GatedResidualW16Batch,4>& ranks,
     return args;
 }
 
-void gated_residual_mix_w16_lanes(const GatedResidualW16Lanes& lanes,
+void gated_residual_mix_w16_lanes(std::span<const std::array<GatedResidualW16Batch,4>> lanes,
     GatedResidualW16Branch branch_kind,bool input_is_multiplier,float epsilon,
     const ExecutionContext& execution){
+    if(lanes.size()<2 || lanes.size()>8 || (lanes[0][0].residual.ne[1]==5 && lanes.size()!=8))
+        throw std::invalid_argument("W16 packing requires eight T5 or two to eight T8 lanes");
     const bool prepare=lanes[0][0].instruction_image.data!=nullptr;
     const bool projection=branch_kind==GatedResidualW16Branch::W8Projection;
     if(prepare && projection)throw std::invalid_argument("W16 projection batch requires materialized output");
+    const int rows=lanes[0][0].residual.ne[1];
     for(const auto& lane:lanes){
+        if(rows==5)for(int r=0;r<4;++r)
+            if(lane[r].weights!=lanes[0][r].weights ||
+               bool(lane[r].branch.data)!=bool(lanes[0][r].branch.data))
+                throw std::invalid_argument("T5 W16 packing requires shared layer weights and uniform branch presence");
         validate_mix(lane,branch_kind,epsilon,execution);
-        if(lane[0].residual.ne[1]!=8 || (lane[0].instruction_image.data!=nullptr)!=prepare)
-            throw std::invalid_argument("W16 batch requires uniform T8 lanes");
+        if((rows!=5 && rows!=8) || lane[0].residual.ne[1]!=rows || (lane[0].instruction_image.data!=nullptr)!=prepare)
+            throw std::invalid_argument("W16 batch requires uniform T5 or T8 lanes");
     }
     for(int rank=0;rank<4;++rank){
         const auto& device=*execution.dev[rank];
         CUDA_CHECK(cudaSetDevice(device.device));
-        hcx::Lanes args;
-        for(int i=0;i<8;++i)args.lane[i]=make_args(lanes[i],rank,input_is_multiplier,epsilon);
-        if(projection)hcx::mix_lanes<1,false><<<dim3(2,64),512,0,device.stream>>>(args);
-        else if(prepare)hcx::mix_lanes<0,true><<<dim3(2,64),512,0,device.stream>>>(args);
-        else hcx::mix_lanes<0,false><<<dim3(2,64),512,0,device.stream>>>(args);
+        hcx::Lanes args{};
+        args.tiles=static_cast<int>(lanes.size());
+        for(int i=0;i<args.tiles;++i)args.lane[i]=make_args(lanes[i],rank,input_is_multiplier,epsilon);
+        const auto launch=[&]<int Rows>(){
+            if(projection)hcx::mix_lanes<1,false,Rows><<<dim3(2,64),512,0,device.stream>>>(args);
+            else if(prepare)hcx::mix_lanes<0,true,Rows><<<dim3(2,64),512,0,device.stream>>>(args);
+            else hcx::mix_lanes<0,false,Rows><<<dim3(2,64),512,0,device.stream>>>(args);
+        };
+        if(rows==5)launch.template operator()<5>();
+        else launch.template operator()<8>();
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -1907,7 +1929,7 @@ void require_gated_residual_w16_tp4(const ExecutionContext&) {
 void reset_gated_residual_w16_packets(const GatedResidualW16Scratch&,cudaStream_t) {
     throw std::invalid_argument("W16 gated residual requires an SM70 build");
 }
-void gated_residual_mix_w16_lanes(const GatedResidualW16Lanes&,GatedResidualW16Branch,bool,float,const ExecutionContext&){
+void gated_residual_mix_w16_lanes(std::span<const std::array<GatedResidualW16Batch,4>>,GatedResidualW16Branch,bool,float,const ExecutionContext&){
     throw std::invalid_argument("W16 gated residual requires an SM70 build");
 }
 void gated_residual_mix_w16_tp4(const std::array<GatedResidualW16Batch,4>&,

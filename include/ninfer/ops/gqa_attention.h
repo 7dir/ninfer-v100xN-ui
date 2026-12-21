@@ -204,8 +204,11 @@ struct ShortScoreLane {
     Tensor query,positions,scores,gate,output;
     PagedKVLayerView cache;
 };
-// Eight T8 lanes with separate FP16 images of their Q8-G64 pages.
+// Eight lanes with separate FP16 images of their Q8-G64 pages.
 struct ShortDenseLane { Tensor query,positions,mirror,gate,output; };
+// Same split and FP32 partials as gqa_attention_short_dense, eight H4 lanes of width 5 or 8.
+void gqa_attention_short_dense_batch(const std::array<ShortDenseLane,8>& lanes,
+                                     WorkspaceArena& workspace,cudaStream_t stream);
 void gqa_attention_dense_batch(const std::array<ShortDenseLane,8>& lanes,
                                WorkspaceArena& workspace,cudaStream_t stream);
 void gqa_attention_short_batch(const std::array<ShortScoreLane,8>& lanes,
@@ -253,7 +256,7 @@ void gqa_attention_prefill_quads(const Tensor& q, const Tensor& positions, const
                                  int groups, float scale, const PagedKVLayerView& cache,
                                  WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
 
-// SM70 H4/KV1, T1..8 with the same represented inputs as long-score GQA.
+// SM70 H4/KV1 or PerQuery16/MtpQueryUnion20 H8/KV1, T1..8 with the same represented inputs as long-score GQA.
 // Uses a shared selected-page union, online FP32 split statistics and
 // FP32 PV numerators. Its FP16 result may differ from ordinary Page4.
 // Refresh publishes the first query's selected complete groups in an
@@ -269,7 +272,8 @@ enum class LongHeadLocalSelection { Fresh, Refresh, Reuse };
 // MtpQueryUnion40 selects a common max-query first-row Top512 on Refresh,
 // appends causal tails, and retains that plan across the caller-owned round.
 // It is the frozen MTP numerical profile, not per-query native QSA.
-enum class LongHeadLocalProfile { Shared40, PerQuery16, MtpQueryUnion40 };
+// MtpQueryUnion20 uses the same selection contract on eight heads with 20 splits.
+enum class LongHeadLocalProfile { Shared40, PerQuery16, MtpQueryUnion40, MtpQueryUnion20 };
 inline constexpr int kGqaLongHeadLocalRetainedWords = kGqaSelectedCompleteGroups + 1;
 [[nodiscard]] std::size_t gqa_attention_long_head_local_workspace_bytes(int index_elements, int query_rows,
     LongHeadLocalProfile profile = LongHeadLocalProfile::Shared40);

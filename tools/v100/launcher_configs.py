@@ -129,6 +129,6 @@ class ConfigurationLibrary:
         if (not isinstance(data, dict) or data.get('format') != 'ninfer-launcher-config' or
                 data.get('version') != 1 or not isinstance(data.get('name'), str) or
                 not data['name'].strip() or not isinstance(data.get('settings'), dict)):
-            raise ValueError('请选择 NInfer 配置 JSON 文件')
+            raise ValueError('请选择 fly 配置 JSON 文件')
         values = {key: value for key, value in data['settings'].items() if key not in PRIVATE_FIELDS}
         return data['name'].strip(), values

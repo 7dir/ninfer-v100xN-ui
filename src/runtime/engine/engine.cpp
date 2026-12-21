@@ -338,6 +338,33 @@ ModelSamplingDefaults Engine::sampling_defaults() const {
     return impl_->sampling_defaults;
 }
 
+LiveSession Engine::open_live(){
+    return std::visit([owner=impl_](auto& executor)->LiveSession{
+        using T=std::remove_cvref_t<decltype(executor)>;
+        if constexpr(!std::is_same_v<T,std::monostate>){
+            using Exec=std::remove_reference_t<decltype(*executor)>;
+            using Prompt=typename Exec::PreparedPrompt;
+            if constexpr(requires { &Exec::Program::advance_live; }){
+                auto lease=executor->reserve_live();
+                auto* exec=executor.get();
+                return {
+                    [owner,lease,exec](PromptInput input,const PreparationControl& control){
+                        auto p=exec->stage_live(std::move(input),control);
+                        auto summary=p.summary();
+                        auto stats=p.preparation_stats();
+                        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                            summary,stats,SamplingMode::NonThinking,std::move(p)));
+                    },
+                    [owner,lease,exec](PreparedPrompt p,std::uint32_t limit,const std::function<bool()>& newer){
+                        return exec->advance_live(std::move(std::get<Prompt>(p.impl_->value)),limit,newer);
+                    }
+                };
+            }
+        }
+        throw std::invalid_argument("live vision requires Qwen4");
+    },impl_->executor);
+}
+
 GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                                 const PreparationControl& control) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }

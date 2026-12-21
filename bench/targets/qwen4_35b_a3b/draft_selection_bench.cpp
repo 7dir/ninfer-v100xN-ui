@@ -26,6 +26,7 @@ struct Options {
     std::filesystem::path model, workload, output;
     std::string mode;
     std::uint32_t selection_interval = 512, warmup_tokens = 16;
+    std::uint32_t tp = 4, mtp_drafts = 4, ram_window = 0;
     std::uint32_t capacity = 262144, chunk = 4096;
     bool warmup = true, row_prefill = false, short_dense = false, long_context = false, mtp_long_context = false;
 };
@@ -43,8 +44,8 @@ Options parse(int argc, char** argv) {
             std::cout << "Usage: ninfer_qwen4_draft_selection_bench --model MODEL.ninfer "
                          "--workload mixed-v2-prepared.json --output REPORT.json "
                          "--mode mtp|fixed|acceptance|throughput|phase|phase-probe "
-                         "[--capacity N] [--chunk N] [--selection-interval N] [--no-warmup | --warmup-tokens N] [--row-prefill] [--short-dense] [--long-context | --mtp-long-context]\n"
-                         "TP4 devices 0,1,2,3; W16/Fast/Q8; default capacity 262144; chunk 4096.\n"
+                         "[--tp 2|4] [--mtp-drafts 3|4] [--ram-kv-window N] [--capacity N] [--chunk N] [--selection-interval N] [--no-warmup | --warmup-tokens N] [--row-prefill] [--short-dense] [--long-context | --mtp-long-context]\n"
+                         "Default TP4 devices 0,1,2,3. TP2 native MTP uses 0,1 and optional RAM-KV ratio 1. W16/Fast/Q8; default capacity 262144; chunk 4096.\n"
                          "One Engine per mode; every frozen task runs to model stop or its "
                          "configured output limit, without intervention. Default warmup: "
                          "first task, 16 output tokens, excluded from scores.\n";
@@ -62,12 +63,16 @@ Options parse(int argc, char** argv) {
         else if (flag == "--workload") options.workload = value;
         else if (flag == "--output") options.output = value;
         else if (flag == "--mode") options.mode = value;
-        else if (flag == "--selection-interval" || flag == "--warmup-tokens" || flag == "--capacity" || flag == "--chunk") {
+        else if (flag == "--selection-interval" || flag == "--warmup-tokens" || flag == "--capacity" || flag == "--chunk" ||
+                 flag == "--tp" || flag == "--mtp-drafts" || flag == "--ram-kv-window") {
             require(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos,
-                    "selection interval must be a positive uint32");
+                    "numeric option requires a positive uint32");
             const auto number = std::stoull(value);
-            require(number > 0 && number <= UINT32_MAX, "selection interval must be a positive uint32");
-            if (flag == "--capacity") options.capacity = static_cast<std::uint32_t>(number);
+            require(number > 0 && number <= UINT32_MAX, "numeric option requires a positive uint32");
+            if (flag == "--tp") options.tp = static_cast<std::uint32_t>(number);
+            else if (flag == "--mtp-drafts") options.mtp_drafts = static_cast<std::uint32_t>(number);
+            else if (flag == "--ram-kv-window") options.ram_window = static_cast<std::uint32_t>(number);
+            else if (flag == "--capacity") options.capacity = static_cast<std::uint32_t>(number);
             else if (flag == "--chunk") options.chunk = static_cast<std::uint32_t>(number);
             else if (flag == "--warmup-tokens") options.warmup_tokens = static_cast<std::uint32_t>(number);
             else options.selection_interval = static_cast<std::uint32_t>(number);
@@ -79,8 +84,14 @@ Options parse(int argc, char** argv) {
             "capacity must be at most 1048576; chunk must be 8..8192");
     require(options.mode == "mtp" || options.mode == "fixed" || options.mode == "acceptance" ||
             options.mode == "throughput" || options.mode == "phase" || options.mode == "phase-probe", "--mode must be mtp, fixed, acceptance, throughput, phase or phase-probe");
-    require(!options.mtp_long_context || (options.mode != "fixed" && !options.long_context && !options.row_prefill),
-            "--mtp-long-context requires native/adaptive MTP4 without DF2-only options");
+    require(options.tp == 4 || (options.tp == 2 && options.mode == "mtp" && !options.row_prefill),
+            "TP2 requires native MTP without row prefill");
+    require((options.mtp_drafts == 3 || options.mtp_drafts == 4) &&
+            (!seen.contains("--mtp-drafts") || options.mode == "mtp"), "--mtp-drafts requires native MTP3 or MTP4");
+    require(!options.ram_window || (options.tp == 2 && options.ram_window <= options.capacity),
+            "RAM-KV requires TP2 and a window no larger than capacity");
+    require(!options.mtp_long_context || (options.mode != "fixed" && !options.long_context),
+            "--mtp-long-context requires native MTP3/4 or adaptive MTP4 without DF2-only options");
     require(!std::filesystem::exists(options.output), "output already exists; use a new report path");
     return options;
 }
@@ -244,10 +255,14 @@ int run(int argc, char** argv) {
 
     ninfer::EngineOptions options;
     options.artifact_path = cli.model;
-    options.tp = 4;
-    options.devices = {0, 1, 2, 3};
+    options.tp = cli.tp;
+    for (unsigned rank = 0; rank < cli.tp; ++rank) options.devices.push_back(rank);
+    if (cli.ram_window) {
+        options.ram_kv.gpu_tokens = cli.ram_window;
+        options.ram_kv.context_per_gpu_token = 1;
+    }
     options.max_context = capacity;
-    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(capacity);
+    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(cli.ram_window ? cli.ram_window : capacity);
     options.prefix_cache_tokens = 0;
     options.max_concurrency = 1;
     options.prefill_chunk = chunk;
@@ -262,7 +277,7 @@ int run(int argc, char** argv) {
     options.qwen4_mtp4_long_context = cli.mtp_long_context;
     options.use_cuda_graph = true;
     options.speculative.backend = cli.mode == "mtp" ? ninfer::SpeculativeBackend::Mtp : ninfer::SpeculativeBackend::DFlash;
-    options.speculative.draft_tokens = cli.mode == "mtp" ? 4 : 7;
+    options.speculative.draft_tokens = cli.mode == "mtp" ? cli.mtp_drafts : 7;
     options.speculative.proposal_head = cli.mode == "fixed" ? ninfer::ProposalHead::Full : ninfer::ProposalHead::Optimized;
     options.speculative.selection_policy = cli.mode == "acceptance" ? ninfer::DraftSelectionPolicy::Acceptance :
         cli.mode == "phase" ? ninfer::DraftSelectionPolicy::Phase :
@@ -274,7 +289,7 @@ int run(int argc, char** argv) {
     options.full_batch_decode_observer = [&](double elapsed, std::uint32_t committed) {
         rounds.emplace_back(committed, elapsed);
     };
-    std::cout << "Loading " << cli.mode << " TP4 W16 (one Engine, frozen token inputs)" << std::endl;
+    std::cout << "Loading " << cli.mode << " TP" << cli.tp << " W16 (one Engine, frozen token inputs)" << std::endl;
     const auto load_started = Clock::now();
     ninfer::Engine engine(options);
     const auto load_seconds = std::chrono::duration<double>(Clock::now() - load_started).count();
@@ -286,11 +301,11 @@ int run(int argc, char** argv) {
     Json report{{"schema", 1}, {"runtime", "NInfer"}, {"mode", cli.mode}, {"artifact", cli.model.string()},
         {"model_id", summary.model_id}, {"weights_id", summary.weights_id}, {"workload_path", cli.workload.string()},
         {"workload", suite}, {"mixed_configuration", suite.at("sampling")}, {"load_seconds", load_seconds},
-        {"configuration", {{"tp", 4}, {"pp", 1}, {"devices", options.devices}, {"concurrency", 1},
+        {"configuration", {{"tp", cli.tp}, {"pp", 1}, {"devices", options.devices}, {"concurrency", 1},
             {"capacity", capacity}, {"chunk", chunk}, {"target_kv", "int8-group64"}, {"graphs", true},
             {"volta_fast_decode", true}, {"qwen4_hcx_w16", true}, {"short_dense_attention", options.qwen4_short_dense_attention}, {"row_prefill", cli.row_prefill}, {"df2_long_context", cli.long_context},
             {"mtp4_early_verify", cli.mtp_long_context}, {"mtp4_draft_dense_attention", cli.mtp_long_context}, {"mtp4_long_context", cli.mtp_long_context},
-            {"prefix_reuse", false}, {"ram_kv", false}, {"vision", false},
+            {"prefix_reuse", false}, {"ram_kv", cli.ram_window != 0}, {"ram_kv_window", cli.ram_window}, {"ram_kv_ratio", cli.ram_window ? 1 : 0}, {"vision", false},
             {"proposal_head", cli.mode == "fixed" ? "full" : "optimized"},
             {"draft_window", options.speculative.draft_tokens}, {"selection_interval", cli.selection_interval},
             {"stop_token_ids", request.stop.token_ids}, {"seed", 0}, {"thinking_budget", nullptr}}},

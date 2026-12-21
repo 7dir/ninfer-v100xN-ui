@@ -88,7 +88,7 @@ int run_case(int tokens,int width,bool ties,bool dense=false,bool fp16_compute=f
  w.down_l2_bounds=Tensor(bound_storage.data(),DType::FP32,{2048,256});
  const auto qpn=w;
  DeviceBuffer k32_codes,k32_scales;
- const bool packed_draft=dense && fp16_compute && fp16 && (width==128 || width==256) && tokens==1;
+ const bool packed_draft=dense && fp16_compute && fp16 && ((width==128 && (tokens==1 || tokens==8)) || (width==256 && tokens==1));
  ops::Bf16SparseMoeWeights bf;
  DeviceBuffer packed_draft_down;
  if(dense){
@@ -311,7 +311,7 @@ int main(int argc,char** argv){
     if(argc==2 && std::string_view(argv[1])=="--offline-controls"){
         if(cuda_unavailable())return 77;
         int failures=0;
-        for(bool dense:{false,true})for(int tokens:{1,4,5,7,8,31,64,65})
+        for(bool dense:{false,true})for(int tokens:{1,4,5,7,8,31,40,64,65})
             failures+=run_case(tokens,128,false,dense,true,true,!dense,true);
         for(bool ties:{false,true})failures+=run_case(5,128,ties,false,true,true,true,true);
         failures+=run_case(2049,128,false,false,true,true,true,true);
@@ -321,7 +321,7 @@ int main(int argc,char** argv){
     if(argc==2 && std::string_view(argv[1])=="--tp4-verifier8"){
         if(cuda_unavailable())return 77;
         int failures=0;
-        for(int tokens:{7,8,64})for(bool ties:{false,true}){
+        for(int tokens:{7,8,9,40,59,64})for(bool ties:{false,true}){
             failures+=run_case(tokens,128,ties,false,true,true,true);
             failures+=run_case(tokens,128,ties,false,true,true);
         }
@@ -329,7 +329,7 @@ int main(int argc,char** argv){
         // weights on their existing schedules and public scratch envelopes.
         failures+=run_case(8,128,false,false,true,false,true);
         failures+=run_case(8,128,false,true,true,true);
-        std::cout<<(failures?"FAIL":"PASS")<<" TP4 T7/T8/T64 MoE FP64 oracle, ties, layouts, guards, counter reuse and changed-input Graph\n";
+        std::cout<<(failures?"FAIL":"PASS")<<" TP4 T7/T8/T9/T40/T59/T64 MoE FP64 oracle, ties, layouts, guards, counter reuse and changed-input Graph\n";
         return failures?1:0;
     }
     if(argc==2 && std::string_view(argv[1])=="--i256-w13k32"){
@@ -366,7 +366,7 @@ int main(int argc,char** argv){
         return failures?1:0;
     }
     if(draft_w2_only){
-        const int failures=run_case(1,128,false,true,true,true);
+        const int failures=run_case(1,128,false,true,true,true)+run_case(8,128,false,true,true,true)+run_case(8,128,true,true,true,true);
         std::cout<<(failures?"FAIL":"PASS")<<" packed native draft W2 changed-input Graph\n";
         return failures?1:0;
     }

@@ -20,6 +20,6 @@ using GdnCommitBatch=std::array<GdnCommitLane,8>;
 // Write only base+count-1 per layer with the scalar replay's FP32 steps.
 void gdn_commit_batch(const GdnCommitBatch&,const Tensor& counts,cudaStream_t);
 
-// TP4 T8, FP16 readout with independent initial slots and FP32 replay records.
+// TP4 T5 or T8, FP16 readout with independent initial slots and FP32 replay records.
 void gdn_record_norm_batch(const GdnRecordBatch&,float scale,const Tensor& gain,float eps,cudaStream_t);
 }

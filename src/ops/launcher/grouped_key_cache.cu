@@ -432,16 +432,17 @@ void prepare_short_indexed_attention_batch(const std::array<ShortIndexedAttentio
                                            const ShortIndexedAttentionNorms& norms, float eps,
                                            cudaStream_t stream) {
     const bool dense = lanes.front().dense_kv.data != nullptr;
+    const int tokens=lanes.front().input.positions.ne[0];
     ShortIndexBatch batch;
     for (int i = 0; i < 8; ++i) {
         const auto& a = lanes[i];
-        if (a.input.positions.ne[0] != 8 || a.input.query_gate.ne[1] != 4 || !a.input.query_gate.data ||
+        if ((tokens != 8 && !(dense && tokens == 5)) || a.input.positions.ne[0] != tokens || a.input.query_gate.ne[1] != 4 || !a.input.query_gate.data ||
             (a.dense_kv.data != nullptr) != dense || (a.output.index_query.data != nullptr) == dense)
-            throw std::invalid_argument("short indexed attention batch requires uniform H4 T8 verifier lanes");
+            throw std::invalid_argument("short indexed attention batch requires uniform H4 T8 or dense T5 verifier lanes");
         batch.lane[i] = short_index_args(a.input, norms, eps, a.output,
             short_kv_append(a.input, a.value, a.cache, a.dense_kv));
     }
-    if (dense) prepare_short_batch<true><<<dim3(8,6,8),128,0,stream>>>(batch,eps);
+    if (dense) prepare_short_batch<true><<<dim3(tokens,6,8),128,0,stream>>>(batch,eps);
     else prepare_short_batch<false><<<dim3(8,10,8),128,0,stream>>>(batch,eps);
     CUDA_CHECK(cudaGetLastError());
 }

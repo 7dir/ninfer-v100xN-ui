@@ -31,7 +31,7 @@ void volta_w8_gdn_input(const Tensor& input, const NativeW8GdnInputWeights& weig
                        const Tensor& instruction_image = {},
                        VoltaW8GdnObserverStores observers = VoltaW8GdnObserverStores::Publish);
 
-// Independent TP4 T8 snapshots. All eight lanes use the same N8/K16 bank
+// Independent TP4 T5 or T8 snapshots. All eight lanes use the same N8/K16 bank
 // and private convolution slots. Observer images are not needed by replay.
 struct W8GdnLane {
     Tensor input,states,initial,base,image;

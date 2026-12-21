@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 
 #include <cuda_runtime_api.h>
+#include <array>
 #include <span>
 
 namespace ninfer { struct ExecutionContext; }
@@ -78,6 +79,16 @@ void gated_residual_mix_tp4(std::span<const Tensor> input,
     std::span<const Tensor> packets,std::span<const Tensor> epochs,
     std::span<WorkspaceArena* const> workspace,const ExecutionContext& execution,
     const PeerEvents& events,std::span<const Tensor> branch={},std::span<const Tensor> old_gates={});
+
+// Eight independent FP16 T5 calls with injection and no incoming branch.
+// Each lane has its own mailbox and generation. The weight bank is shared.
+struct GatedResidualLane {
+    std::array<Tensor,4> input,mixed,gates,packets,epochs;
+};
+std::size_t gated_residual_batch_workspace_bytes();
+void gated_residual_mix_batch_tp4(const std::array<GatedResidualLane,8>& lanes,
+    const std::array<GatedResidualWeights,4>& weights,float eps,
+    std::array<WorkspaceArena*,4> workspace,const ExecutionContext& execution,const PeerEvents& events);
 
 // Complete rank-ordered sum of four FP16 branch shards, rounded once to
 // FP16, followed by the explicit add/mix transition above. The branch shards

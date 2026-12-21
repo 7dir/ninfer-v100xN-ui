@@ -325,6 +325,31 @@ __global__ __launch_bounds__(128,2) void batch_attention(const __grid_constant__
         l.query,l.positions,l.k,l.v,l.ks,l.vs,l.table,l.plan,l.partial,l.maximum,l.scores,
         8,4,.0625F*1.4426950408889634F,nullptr,blockIdx.x%2);
 }
+// Eight lanes share launch geometry only. Keep the single-lane dense
+// page order, four QK partitions and 64-column PV reductions.
+struct DensePageLane {
+    const __half *query,*mirror,*gate;
+    const int* positions;
+    __half* output;
+    double* partial;
+    float *maximum,*scores;
+};
+struct DensePageBatch {DensePageLane lane[8]; int tokens;};
+template<bool Max>
+__global__ __launch_bounds__(128,2) void dense_page_attention(const __grid_constant__ DensePageBatch batch){
+    const auto& l=batch.lane[blockIdx.x];
+    selected_page4_attention_body<4,1,Max,Max?256:64,Max?4:1,true>(
+        l.query,l.positions,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
+        l.partial,l.maximum,l.scores,batch.tokens,4,.0625F*1.4426950408889634F,l.mirror,0);
+}
+__global__ void dense_page_maximum(const __grid_constant__ DensePageBatch batch){
+    const auto& l=batch.lane[blockIdx.y];
+    selected_page4_partitioned_maximum_body<4>(reinterpret_cast<const float*>(l.partial),l.maximum,4,batch.tokens);
+}
+__global__ void dense_page_merge(const __grid_constant__ DensePageBatch batch){
+    const auto& l=batch.lane[blockIdx.z];
+    merge_short_body(reinterpret_cast<const ShortAttentionPartial<float>*>(l.partial),l.gate,l.output);
+}
 __global__ void batch_maximum(const __grid_constant__ Page4Batch batch){
     const auto& l=batch.lane[blockIdx.y];
     selected_page4_partitioned_maximum_body<4>(reinterpret_cast<const float*>(l.partial),l.maximum,4,8);
@@ -474,7 +499,9 @@ template<class Arena>
 LongHeadLocalScratch allocate_long_head_local(Arena& arena, int tokens,
     LongHeadLocalProfile profile = LongHeadLocalProfile::Shared40) {
     const bool per_query=profile==LongHeadLocalProfile::PerQuery16;
-    const auto rows = std::size_t(4) * tokens * (per_query?16:long_head_local_splits);
+    const bool eight_union=profile==LongHeadLocalProfile::MtpQueryUnion20;
+    const int heads=per_query || eight_union ? 8 : 4;
+    const auto rows=std::size_t(heads)*tokens*(per_query ? 16 : eight_union ? 20 : long_head_local_splits);
     return {static_cast<unsigned long long*>(arena.alloc_bytes(
                 (per_query?tokens:1) * selected_page4_stride * sizeof(unsigned long long)).data),
             static_cast<float*>(arena.alloc_bytes(rows * 256 * sizeof(float)).data),
@@ -623,7 +650,7 @@ void attention_selected_impl(const Tensor& q,const Tensor& positions,const Tenso
             }
             else issue.template operator()<8,2,MaximumOnly>();
         };
-        if constexpr(CacheSelectedH8){
+        if constexpr(CacheSelectedH8 || ShortH8){
             constexpr int maximum_parts=4;
             issue.template operator()<8,1,true,256,maximum_parts>();
             selected_page4_partitioned_maximum<maximum_parts><<<(heads*tokens+3)/4,128,0,stream>>>(
@@ -750,7 +777,7 @@ std::size_t gqa_attention_long_head_local_workspace_bytes(int index_elements, in
     if (index_elements <= kGqaShortScoreMaximumGroups || query_rows < 1 || query_rows > 8)
         throw std::invalid_argument("long head-local GQA requires a long score envelope and T1..8");
     WorkspaceLayoutBuilder layout;
-    if(profile!=LongHeadLocalProfile::Shared40 && profile!=LongHeadLocalProfile::PerQuery16 && profile!=LongHeadLocalProfile::MtpQueryUnion40)
+    if(profile!=LongHeadLocalProfile::Shared40 && profile!=LongHeadLocalProfile::PerQuery16 && profile!=LongHeadLocalProfile::MtpQueryUnion40 && profile!=LongHeadLocalProfile::MtpQueryUnion20)
         throw std::invalid_argument("unknown long head-local attention profile");
     (void)allocate_long_head_local(layout, query_rows, profile);
     const int pivot_rows = index_elements >= 8193 ? query_rows : 0;
@@ -770,12 +797,15 @@ void gqa_attention_long_head_local(const Tensor& q, const Tensor& positions, con
     const bool refresh = selection == LongHeadLocalSelection::Refresh;
     const bool fresh = selection == LongHeadLocalSelection::Fresh;
     const bool per_query=profile==LongHeadLocalProfile::PerQuery16;
-    const bool mtp_union=profile==LongHeadLocalProfile::MtpQueryUnion40;
-    if(gate.data && !shape(gate,DType::FP16,256,4,tokens))throw std::invalid_argument("long attention gate shape differs");
+    const int heads=q.ne[1];
+    const bool eight_union=profile==LongHeadLocalProfile::MtpQueryUnion20;
+    if(eight_union ? heads!=8 : heads!=4 && !(heads==8 && per_query))throw std::invalid_argument("unsupported long attention head count");
+    const bool mtp_union=eight_union || profile==LongHeadLocalProfile::MtpQueryUnion40;
+    if(gate.data && !shape(gate,DType::FP16,256,heads,tokens))throw std::invalid_argument("long attention gate shape differs");
     if((!mtp_union && profile!=LongHeadLocalProfile::Shared40 && !per_query) || (per_query && !fresh))
         throw std::invalid_argument("per-query long attention requires fresh per-query selection");
-    if (tokens < 1 || tokens > 8 || !shape(q, DType::FP16, 256, 4, tokens) ||
-        !shape(out, DType::FP16, 256, 4, tokens) || !shape(positions, DType::I32, tokens) ||
+    if (tokens < 1 || tokens > 8 || !shape(q, DType::FP16, 256, heads, tokens) ||
+        !shape(out, DType::FP16, 256, heads, tokens) || !shape(positions, DType::I32, tokens) ||
         !(scale > 0) || !std::isfinite(scale) || cache.head_dim != 256 || cache.num_kv_heads != 1 ||
         cache.dtype != DType::I8 || cache.quant_group != 64 || pages <= 0 ||
         !plane(cache.k_pages, DType::I8, 256, 1, pages) || !plane(cache.v_pages, DType::I8, 256, 1, pages) ||
@@ -788,7 +818,7 @@ void gqa_attention_long_head_local(const Tensor& q, const Tensor& positions, con
                     !shape(scores, DType::FP32, groups, tokens))) ||
         (fresh ? retained.data != nullptr : !shape(retained, DType::I32, kGqaLongHeadLocalRetainedWords)) ||
         (!fresh && !refresh && !reuse))
-        throw std::invalid_argument("long head-local GQA requires H4/KV1 FP16, complete INT8 G64 KV and valid selection state");
+        throw std::invalid_argument("long head-local GQA requires H4 or H8/KV1 FP16, complete INT8 G64 KV and valid selection state");
 
     auto scope = workspace.scope();
     const auto scratch = allocate_long_head_local(workspace, tokens, profile);
@@ -823,8 +853,11 @@ void gqa_attention_long_head_local(const Tensor& q, const Tensor& positions, con
         static_cast<const int*>(cache.block_table.data), scratch.plan, static_cast<half*>(out.data),
         scratch.numerators, scratch.statistics, tokens, scale * 1.4426950408889634F,static_cast<const half*>(gate.data)};
     if(per_query){
-        long_head_local<16,true><<<dim3(4,16,tokens),256,0,stream>>>(args);
-        merge_long_head_local<16,true><<<dim3(4,1,tokens),256,0,stream>>>(args);
+        long_head_local<16,true><<<dim3(heads,16,tokens),256,0,stream>>>(args);
+        merge_long_head_local<16,true><<<dim3(heads,1,tokens),256,0,stream>>>(args);
+    }else if(eight_union){
+        long_head_local<20,false,8><<<dim3(8,20),256,0,stream>>>(args);
+        merge_long_head_local<20,false,8><<<dim3(8,tokens),256,0,stream>>>(args);
     }else{
         long_head_local<40,false><<<dim3(4,long_head_local_splits),256,0,stream>>>(args);
         merge_long_head_local<40,false><<<dim3(4,tokens),256,0,stream>>>(args);
@@ -840,6 +873,36 @@ void gqa_attention_selected(const Tensor& q,const Tensor& positions,const Tensor
     if(q.ne[1]==8 && q.ne[2]<=6 && q.dtype==DType::FP16 && cache.dtype==DType::I8)
         attention_selected_impl<false,false,false,false,true>(q,positions,selected,scale,cache,workspace,out,stream);
     else attention_selected_impl<false>(q,positions,selected,scale,cache,workspace,out,stream);
+}
+
+void gqa_attention_short_dense_batch(const std::array<ShortDenseLane,8>& lanes,
+                                     WorkspaceArena& workspace,cudaStream_t stream){
+#ifdef NINFER_VOLTA_BUILD
+    auto scope=workspace.scope();
+    DensePageBatch batch{};
+    const int tokens=batch.tokens=lanes[0].query.ne[2];
+    if(tokens!=5 && tokens!=8)throw std::invalid_argument("expected dense T5 or T8 page batch");
+    for(int i=0;i<8;++i){
+        const auto& in=lanes[i];
+        if(!shape(in.query,DType::FP16,256,4,tokens) || !shape(in.gate,DType::FP16,256,4,tokens) ||
+           !shape(in.output,DType::FP16,256,4,tokens) || !shape(in.positions,DType::I32,tokens) ||
+           !shape(in.mirror,DType::FP16,256,kGqaShortDensePositionLimit,2))
+            throw std::invalid_argument("invalid dense H4 page batch");
+        batch.lane[i]={static_cast<const __half*>(in.query.data),static_cast<const __half*>(in.mirror.data),
+            static_cast<const __half*>(in.gate.data),static_cast<const int*>(in.positions.data),
+            static_cast<__half*>(in.output.data),
+            static_cast<double*>(workspace.alloc_bytes(32*splits*sizeof(ShortAttentionPartial<float>)).data),
+            static_cast<float*>(workspace.alloc_bytes(32*sizeof(float)).data),
+            static_cast<float*>(workspace.alloc_bytes(selected_page4_entries*32*4*sizeof(float)).data)};
+    }
+    dense_page_attention<true><<<dim3(8,4,splits),128,(32*264+32*264+40)*2+64,stream>>>(batch);
+    dense_page_maximum<<<dim3(tokens,8),128,0,stream>>>(batch);
+    dense_page_attention<false><<<dim3(8,4,splits),128,(264+32*72+32*40)*2+64,stream>>>(batch);
+    dense_page_merge<<<dim3(4,tokens,8),256,0,stream>>>(batch);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    throw std::invalid_argument("dense page batch requires SM70");
+#endif
 }
 
 void gqa_attention_short_batch(const std::array<ShortScoreLane,8>& lanes,WorkspaceArena& workspace,cudaStream_t stream){

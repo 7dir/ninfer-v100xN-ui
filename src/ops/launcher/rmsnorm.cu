@@ -234,7 +234,7 @@ void launch_gdn_norm_batch(const GdnRecordBatch& lanes,const Tensor& gain,float 
         batch.gate[i]=static_cast<const __half*>(lanes[i].gate.data);
         batch.output[i]=static_cast<__half*>(lanes[i].norm.data);
     }
-    sigmoid_batch<<<dim3(64,8),128,0,stream>>>(batch,static_cast<const __nv_bfloat16*>(gain.data),eps);
+    sigmoid_batch<<<dim3(8*lanes.front().v.ne[2],8),128,0,stream>>>(batch,static_cast<const __nv_bfloat16*>(gain.data),eps);
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail

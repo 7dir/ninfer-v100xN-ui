@@ -1,11 +1,20 @@
-# NInfer CLI
+# fly CLI
 
 Qwen4's experimental TP2 Text/CPU Vision RAM-KV route also uses `--ram-kv-window N` or `auto`,
 with None/native MTP and one request. It retains native logical positions and complete
 compressed QSA keys while selecting only resident KV pages. Historical retrieval uses
 committed QSA queries; the page mapping stays fixed through each MTP transaction.
-Prefix reuse and GPU Vision are disabled. Add `--vision --vision-device cpu` for
-the CPU encoder; this combined route still awaits real-model qualification.
+Prefix checkpoints retain the working set and committed queries. Historical
+branches also preserve evicted KV pages. Use `--vision --vision-device cpu`
+for the CPU encoder. GPU Vision is unavailable with RAM-KV.
+With TP2 and `--qwen4-hcx-w16`, use `--kv-capacity auto` without RAM-KV
+to limit context to the complete GPU window with 160 MiB of planned headroom.
+To allow eviction, use `--ram-kv-window auto --ram-kv-ratio 1`
+and omit `--kv-capacity` to maximize residency. After uploading weights, the engine
+sizes the window in 64-token pages against the smaller free-memory budget,
+allowing 160 MiB of planned headroom. The logical context stays unchanged.
+A numeric window fixes the cap. Explicit `--kv-capacity auto` uses the standard
+1024 MiB headroom instead.
 The numeric cap must cover `prefill-chunk+8192`;
 the full logical packed KV archive across both ranks must fit the host budget.
 The TP2 350 decode / 5000 prefill qualification remains open.
@@ -23,7 +32,7 @@ Omitted `--kv-capacity` follows the GPU cap. Use `--ram-kv-ratio R` to set the r
 includes other allocations. CPU Vision with TP1/TP2 PP1 uses only the dense window
 for multimodal requests. [Resident window rules](serving.md#cpu-visual-encoding-012).
 
-`build/apps/ninfer` runs one request against one registered `.ninfer` artifact. Build NInfer and
+`build/apps/ninfer` runs one request against one registered `.ninfer` artifact. Build fly and
 download an artifact using the [project README](../README.md) before following this guide.
 
 ## Text input
@@ -266,15 +275,15 @@ floating-point rounding and outputs.
 | `--kv-dtype bf16\|int8` | KV-cache storage | `bf16` |
 | `--prefix-cache-tokens N` | historical host KV budget in unique page-rounded Main Text tokens; `0` disables historical branches, preserving current GPU-prefix reuse | `384000` |
 | `--volta-long-attention` | experimental complete-history attention arithmetic with INT8 KV on SM70 27B TP2/TP4 PP1. Supports 1–8 active requests and applicable Vision and DFlash routes. Excludes RAM-KV. May change output IDs | off |
-| `--volta-fast-decode` | experimental QUASAR SM70 packed NVFP4 FP32 epilogue and MTP W8 reductions. Supports Text and applicable Vision routes with None/MTP on TP1/TP2/TP4 and text-only DFlash on TP2/TP4. Qwen4 NVFP4 uses FP16 activations and FP32 Tensor Core projections for Text/None/MTP. Qwen4's W8 artifacts require this flag and TP2/TP4; FC32 requires TP4. The Qwen4 experimental arithmetic can change logits, acceptance and output. See the [Qwen4 adaptation](qwen4-release.md) for artifact IDs, qualification and results | off |
-| `--qwen4-short-dense-attention` | experimental Qwen4 SM70 TP4 fixed DFlash2-7, TP4 MTP4 or text TP2 W16 MTP4 with `--volta-fast-decode` and INT8 group-64 KV. TP2 permits RAM-KV; its short resident floor contains the complete dense history. For prompts up to 2051 tokens, short queries use complete causal history through position 2559 and native sparse QSA from position 2560. Longer prompts use native sparse QSA throughout. Outputs and draft acceptance may change | off |
-| `--qwen4-mtp4-draft-dense-attention` | experimental head-local attention for the SM70 TP4 native MTP4 drafter and commit alignment. Requires `--qwen4-short-dense-attention`. FP16 normalized partials can change draft IDs and acceptance | off |
+| `--volta-fast-decode` | experimental QUASAR SM70 packed NVFP4 FP32 epilogue and MTP W8 reductions. Supports Text and applicable Vision routes with None/MTP on TP1/TP2/TP4 and text-only DFlash on TP2/TP4. Qwen4 NVFP4 uses FP16 activations and FP32 Tensor Core projections for Text/None/MTP. Qwen4's W8 artifacts require this flag and TP2/TP4; FC32 also supports experimental TP2 text MTP3/4 with W16, short dense attention, draft dense attention, early verification and the optimized proposal head. The Qwen4 experimental arithmetic can change logits, acceptance and output. See the [Qwen4 adaptation](qwen4-release.md) for artifact IDs, qualification and results | off |
+| `--qwen4-short-dense-attention` | experimental Qwen4 SM70 TP4 fixed DFlash2-7, TP4 MTP3/4 or text/CPU Vision TP2 W16 MTP3/4 with `--volta-fast-decode` and INT8 group-64 KV. TP2 permits RAM-KV; its short resident floor contains the complete dense history. With the TP2 long-MTP profile only the drafter uses the short dense mirror. Otherwise, for prompts up to 2051 tokens, short queries use complete causal history through position 2559 and native sparse QSA from position 2560. Longer prompts use native sparse QSA throughout. Outputs and draft acceptance may change | off |
+| `--qwen4-mtp4-draft-dense-attention` | experimental head-local attention for the SM70 TP4 native MTP3/4 drafter and commit alignment. TP2 W16 uses its eight-head FP32 numerator path and requires this switch for FC32. Requires `--qwen4-short-dense-attention`. FP16 normalized partials can change draft IDs and acceptance | off |
 | `--qwen4-mtp4-target-dense-attention` | experimental head-local attention with FP32 partial numerators for short main-model queries on SM70 TP4 native MTP4. Requires `--qwen4-short-dense-attention`. Output IDs and acceptance can change | off |
-| `--qwen4-mtp4-early-verify` | experimental Qwen4 N8/K16 on SM70 TP4 NVLink with CUDA Graphs, INT8 group-64 KV, `--volta-fast-decode`, `--qwen4-short-dense-attention` and the optimized native MTP4 head. Greedy prompts up to 2051 tokens use a balanced candidate set for the first aligned draft and can omit the bonus after evaluating all four drafts. Committed text reranks native proposals in rounds that start before position 2560. Target verification uses the full vocabulary. Draft acceptance and output may change | off |
-| `--qwen4-hcx-w16` | experimental W16 hyper-connections on the Qwen4 HCX W16 draft artifact with SM70 TP2/TP4 direct NVLink, `--volta-fast-decode` and native MTP4. The entire request uses W16 when the initial prompt has at most 2051 occupied tokens. TP2 uses materialized branch projections and is text-only. On TP4 longer prompts can use `--qwen4-mtp4-long-context`. This profile can change output and draft acceptance. | off |
+| `--qwen4-mtp4-early-verify` | experimental Qwen4 N8/K16 on SM70 TP4 NVLink or TP2 W16 direct P2P with CUDA Graphs, INT8 group-64 KV, `--volta-fast-decode`, `--qwen4-short-dense-attention` and the optimized native MTP3/4 head. MTP3 retains ordinary bonus verification. Greedy MTP4 prompts up to 2051 tokens use a balanced candidate set for the first aligned draft and can omit the bonus after evaluating all four drafts. Committed text reranks native proposals in rounds that start before position 2560. Target verification uses the full vocabulary. Draft acceptance and output may change | off |
+| `--qwen4-hcx-w16` | experimental W16 hyper-connections on the Qwen4 HCX W16 draft artifact with SM70 TP2 direct P2P or TP4 full-mesh NVLink, `--volta-fast-decode` and native MTP3/4. Short prompts through 2051 tokens use W16 except for wide TP2 target prefill under the long MTP profile. TP2 uses materialized branch projections and accepts text or CPU Vision. On TP2 and TP4 longer prompts can use `--qwen4-mtp4-long-context`. This profile can change output and draft acceptance. | off |
 | `--qwen4-df2-long-context` | Experimental fixed DF2-7, SM70 TP4, one text request, W16 + Fast Decode, complete GPU KV. After ordinary long prefill, decode uses W16 and independent query-local selection/reduction (16 splits). Requires no Vision, RAM-KV or adaptive proposer selection. Can change logits, output and acceptance. Frozen GPQA20 scores19/20; real DSH reaches63.7K input with reviewed tools/answers. No1M model qualification; see [campaign](qwen4-release.md). | off |
 | `--qwen4-df2-row-prefill` | Experimental Qwen4 TP4 text DFlash2-7 with `--qwen4-hcx-w16` and prefill chunk above 256. Target prefill chunks above 256 use row-sharded hyper-connections. Smaller chunks and verification retain the selected W16 profile. Output IDs and acceptance can change. | off |
-| `--qwen4-mtp4-long-context` | experimental greedy long-context decode on the same TP4 W16 artifact. Requires `--qwen4-hcx-w16`, `--qwen4-mtp4-early-verify` and `--qwen4-mtp4-draft-dense-attention`. After prefill it enables W16, adaptive T4/T5 verification and head-local sparse attention. At long frontiers it periodically refreshes the target's selected groups and reuses the draft groups with causal updates. The verifier still evaluates four drafts against the full vocabulary. This option can change outputs. | off |
+| `--qwen4-mtp4-long-context` | experimental greedy long-context decode on TP2 or TP4 W16 artifacts. Requires `--qwen4-hcx-w16`, `--qwen4-mtp4-early-verify` and `--qwen4-mtp4-draft-dense-attention`. Supports native MTP3/4, with optional bonus omission only for MTP4. TP2 uses native H8 target attention and W16 after wide prefill. Starting at 32768 occupied positions, eligible fully resident TP2 long prompts refresh the target selection every two rounds. Evicting windows use resident-page selection. See [serving](serving.md) for refresh and draft semantics. This option can change outputs. | off |
 | `--spec mtp\|dflash` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B | unset |
 | `--mtp-adaptive` | adjust MTP draft length per request, from 1 through `--draft-tokens` | off |
@@ -417,7 +426,7 @@ unallocated. It does not probe allocations or resize the pool at request time. T
 CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 
-At Engine startup NInfer reserves model weights, persistent sequence state, one phase-reused
+At Engine startup fly reserves model weights, persistent sequence state, one phase-reused
 Program scratch arena, the maximum Vision request-transient buffer when Vision is enabled, and a
 separate CUDA Graph driver allowance. Scratch is the maximum of the enabled Text, MTP, DFlash, and
 Vision phases, not their sum. Its prefill bound uses

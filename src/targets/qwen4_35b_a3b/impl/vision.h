@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/host_vision.h"
 #include <ninfer/types.h>
 
@@ -72,13 +73,27 @@ std::shared_ptr<const HostVisionWeights> materialize_host_vision(
 std::vector<std::uint16_t> encode_host_vision(const HostVisionWeights& weights,
     std::span<const std::uint16_t> patches,std::array<int,3> grid,
     const PreparationControl& preparation={});
-[[nodiscard]] std::size_t vision_workspace_bytes(int max_merged_tokens);
+[[nodiscard]] std::size_t vision_workspace_bytes(int max_merged_tokens,bool parallel=false,bool host_estimate=false);
+
+// Independent ingress stream for short live frames. Only immutable tower
+// weights are shared with the decoder.
+inline constexpr int live_frame_limit=1024;
+std::size_t live_vision_bytes(bool host_estimate=false);
+
+struct VisionTeam {
+    ExecutionContext& execution;
+    const ops::PeerEvents& events;
+    std::array<const VisionWeights*,4> weights{};
+    std::array<WorkspaceArena*,4> arenas{};
+};
+void encode_vision_parallel(const VisionTeam& team,std::span<const std::uint16_t> patches,
+                            std::array<int,3> grid,Tensor& output);
 
 // Patches are BF16 [t*h*w,1536] in merge-block order, with [C,T,H,W]
 // features inside each patch. Temporal groups are independent in each
 // Vision attention block. Output is device BF16 [2048,t*h*w/4].
 void encode_vision(const VisionWeights& weights, std::span<const std::uint16_t> patches,
                    std::array<int,3> grid, WorkspaceArena& workspace, Tensor& output,
-                   cudaStream_t stream);
+                   cudaStream_t stream,bool small_screen=false);
 
 } // namespace ninfer::targets::qwen4_35b_a3b

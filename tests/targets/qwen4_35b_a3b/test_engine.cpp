@@ -218,7 +218,7 @@ void test_ram_kv(EngineOptions options,const std::vector<TokenId>& coding,bool e
     request.execution.sampling.temperature=0;
     request.execution.sampling.seed=17;
     request.stop.include_model_defaults=false;
-    const auto run=[&](Engine& engine,bool expect_archive){
+    const auto run=[&](Engine& engine,bool expect_archive,bool hit=false){
         const auto memory_before=engine.memory_summary();
         const auto stats_before=engine.runtime_stats();
         auto result=engine.generate(engine.prepare_tokens(ids),request);
@@ -226,14 +226,15 @@ void test_ram_kv(EngineOptions options,const std::vector<TokenId>& coding,bool e
         const auto stats=engine.runtime_stats();
         const auto transfers=memory.ram_kv_transfer_bytes-memory_before.ram_kv_transfer_bytes;
         if(result.generated_token_ids.size()!=outputs || result.finish_reason!=FinishReason::OutputLimit ||
-           result.reused_prompt_tokens!=0 || result.prefix_reuse_path!=PrefixReusePath::FullReset ||
-           stats.computed_prefill_tokens-stats_before.computed_prefill_tokens!=occupied ||
+           result.reused_prompt_tokens!=(hit?occupied:0) ||
+           result.prefix_reuse_path!=(hit?PrefixReusePath::AppendAtFrontier:PrefixReusePath::FullReset) ||
+           stats.computed_prefill_tokens-stats_before.computed_prefill_tokens!=(hit?0:occupied) ||
            stats.committed_decode_tokens-stats_before.committed_decode_tokens!=outputs-1 ||
            memory.max_context!=options.max_context ||
            (expect_archive && (memory.kv_capacity!=cap || memory.ram_kv_gpu_tokens!=cap ||
              memory.ram_kv_archive_bytes==0 || memory.ram_kv_archive_bytes>options.ram_kv.budget_bytes)) ||
            (!expect_archive && (memory.ram_kv_gpu_tokens!=0 || memory.ram_kv_archive_bytes!=0)) ||
-           ((transfers>0)!=(expect_archive && evict)))
+           (!hit && (transfers>0)!=(expect_archive && evict)))
             throw std::runtime_error("Qwen4 RAM KV public Engine counters, residency or logical capacity differ");
         std::cout<<"Qwen4 RAM KV graphs="<<(memory.cuda_graph_node_count>0)<<" input="<<occupied
                  <<" resident_cap="<<memory.ram_kv_gpu_tokens<<" transferred="<<transfers<<'\n';
@@ -245,7 +246,10 @@ void test_ram_kv(EngineOptions options,const std::vector<TokenId>& coding,bool e
         Engine engine(options);
         engine.debug_enable_logit_capture(true);
         const auto first=run(engine,true);
+        equal(first,run(engine,true,true));
+        request.execution.allow_prefix_reuse=false;
         equal(first,run(engine,true));
+        request.execution.allow_prefix_reuse=true;
         if(graphs){
             if(engine.memory_summary().cuda_graph_node_count==0)
                 throw std::runtime_error("Qwen4 RAM KV public Engine did not capture Graphs");
@@ -273,6 +277,7 @@ void test_ram_kv_cpu_vision(EngineOptions options,bool evict){
     options.enable_vision=true;options.vision_device=VisionDevice::Cpu;
     options.vision_max_tokens=1024;options.qwen4_vision_max_item_tokens=1024;
     options.ram_kv.context_per_gpu_token=1;
+    options.prefix_cache_tokens=options.max_context;
     RequestOptions request;
     request.execution.requested_output_tokens=outputs;
     request.execution.sampling.temperature=0;
@@ -319,13 +324,14 @@ void test_ram_kv_cpu_vision(EngineOptions options,bool evict){
             const auto memory=engine.memory_summary();
             const auto transfers=memory.ram_kv_transfer_bytes-before.ram_kv_transfer_bytes;
             const auto stats=engine.runtime_stats();
-            if(result.generated_token_ids.size()!=outputs || result.reused_prompt_tokens ||
-               result.prefix_reuse_path!=PrefixReusePath::FullReset ||
+            const bool hit=observed.size()==2;
+            if(result.generated_token_ids.size()!=outputs || result.reused_prompt_tokens!=(hit?count:0) ||
+               result.prefix_reuse_path!=(hit?PrefixReusePath::RestorePrefixCheckpoint:PrefixReusePath::FullReset) ||
                result.finish_reason!=FinishReason::OutputLimit ||
-               stats.computed_prefill_tokens-stats_before.computed_prefill_tokens!=count ||
+               stats.computed_prefill_tokens-stats_before.computed_prefill_tokens!=(hit?0:count) ||
                memory.max_context!=options.max_context || memory.ram_kv_gpu_tokens!=cap ||
                !memory.ram_kv_archive_bytes || memory.ram_kv_archive_bytes>options.ram_kv.budget_bytes ||
-               ((transfers>0)!=evict))
+               (!hit && (transfers>0)!=evict))
                 throw std::runtime_error("CPU Vision RAM KV logical/resident capacity, transfer or publication differs");
             std::string answer=result.content;
             std::transform(answer.begin(),answer.end(),answer.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
@@ -352,17 +358,17 @@ void test_ram_kv_cpu_vision(EngineOptions options,bool evict){
             equal(eager[color],{std::move(result),complete.debug_last_round_logits_bf16()});
         }
     }
-    std::cout<<"PASS CPU Vision + RAM KV None/MTP: changed image, cold replay, full logits/IDs/counters, "
+    std::cout<<"PASS CPU Vision + RAM KV None/MTP: changed image, historical prefix replay, full logits/IDs/counters, "
              <<(evict?"eviction eager/Graph":"zero-transfer complete-GPU parity")<<'\n';
 }
 
-void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding,
+void test_early_verifier(int ranks,unsigned drafts,const char* artifact,const std::vector<TokenId>& coding,
                          const std::vector<TokenId>& long_input={}){
     constexpr unsigned continuation=513;
     EngineOptions options;
     options.artifact_path=artifact;
-    options.devices={0,1,2,3};
-    options.tp=4;
+    options.tp=ranks;
+    for(int r=0;r<ranks;++r)options.devices.push_back(r);
     const char* capacity=std::getenv("NINFER_QWEN4_CAPACITY");
     options.max_context=capacity?std::stoul(capacity):262144;
     options.kv_capacity=KvCapacityPolicy::explicit_capacity(options.max_context);
@@ -378,9 +384,14 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
     options.qwen4_hcx_w16=std::getenv("NINFER_QWEN4_HCX_W16")!=nullptr;
     options.qwen4_mtp4_long_context=!long_input.empty();
     if(options.qwen4_mtp4_long_context && !chunk)options.prefill_chunk=8192;
+    if(const auto* cap=std::getenv("NINFER_QWEN4_RAM_KV_GPU_TOKENS")){
+        options.ram_kv.gpu_tokens=std::stoul(cap);
+        options.ram_kv.context_per_gpu_token=1;
+        options.kv_capacity=KvCapacityPolicy::explicit_capacity(options.ram_kv.gpu_tokens);
+    }
     options.prefix_cache_tokens=0;
     options.speculative.backend=SpeculativeBackend::Mtp;
-    options.speculative.draft_tokens=4;
+    options.speculative.draft_tokens=drafts;
     options.speculative.proposal_head=ProposalHead::Optimized;
     if(std::getenv("NINFER_QWEN4_PREFIX_TEST")){
         options.max_context=4099;
@@ -388,7 +399,7 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
     }
     Engine engine(options);
     if(std::getenv("NINFER_QWEN4_PREFIX_TEST")){
-        std::cout<<"Qwen4 TP4 MTP4 prefix and auto KV qualification"<<std::endl;
+        std::cout<<"Qwen4 TP"<<ranks<<" MTP"<<drafts<<" prefix and auto KV qualification"<<std::endl;
         check_automatic_kv(engine,options);
         test_prefix_reuse(engine,coding,true);
         return;
@@ -407,19 +418,19 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
         (void)engine.memory_summary();
         const auto after=engine.runtime_stats();
         const auto& stats=result.speculative;
-        if(result.generated_token_ids.empty() || stats.draft_window!=4 || stats.accepted_per_position.size()!=4 ||
+        if(result.generated_token_ids.empty() || stats.draft_window!=drafts || stats.accepted_per_position.size()!=drafts ||
            after.computed_prefill_tokens-before.computed_prefill_tokens!=occupied ||
            after.committed_decode_tokens-before.committed_decode_tokens!=result.generated_token_ids.size()-1 ||
            after.speculative_accepted_tokens-before.speculative_accepted_tokens!=stats.accepted_tokens ||
            after.speculative_drafted_tokens-before.speculative_drafted_tokens!=stats.drafted_tokens ||
            after.decode_rounds-before.decode_rounds!=stats.rounds)
-            throw std::runtime_error("Qwen4 early MTP4 publication accounting differs");
+            throw std::runtime_error("Qwen4 early MTP publication accounting differs");
     };
     const auto run=[&](const std::vector<TokenId>& ids,const RequestOptions& settings){
         const auto before=engine.runtime_stats();
         const auto result=engine.generate(engine.prepare_tokens(ids,false),settings);
         check(before,result,ids.size());
-        std::cout<<"Qwen4 early MTP4 outputs="<<result.generated_token_ids.size()<<" rounds="
+        std::cout<<"Qwen4 early MTP"<<drafts<<" outputs="<<result.generated_token_ids.size()<<" rounds="
                  <<result.speculative.rounds<<" drafted="<<result.speculative.drafted_tokens<<" accepted="
                  <<result.speculative.accepted_tokens<<'\n';
         return result;
@@ -430,7 +441,7 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
         const auto full=run(long_input,settings);
         if(full.finish_reason!=FinishReason::OutputLimit || full.generated_token_ids.size()!=64 ||
            full.speculative.drafted_tokens<16)
-            throw std::runtime_error("Qwen4 long MTP4 did not complete enough rounds to refresh Page4");
+            throw std::runtime_error("Qwen4 long MTP did not complete enough rounds to refresh Page4");
 
         auto stopped=settings;
         const auto stop=full.generated_token_ids[24];
@@ -440,7 +451,7 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
         if(actual.finish_reason!=FinishReason::StopToken || actual.generated_token_ids.size()!=
                 static_cast<std::size_t>(last-full.generated_token_ids.begin()) ||
            !std::equal(actual.generated_token_ids.begin(),actual.generated_token_ids.end(),full.generated_token_ids.begin()))
-            throw std::runtime_error("Qwen4 long MTP4 stop changed the committed prefix");
+            throw std::runtime_error("Qwen4 long MTP stop changed the committed prefix");
 
         const auto before=engine.runtime_stats();
         auto handle=engine.submit(engine.prepare_tokens(long_input,false),settings);
@@ -450,24 +461,24 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
         if(cancelled.finish_reason!=FinishReason::Cancelled || cancelled.generated_token_ids.size()>=64 ||
            !std::equal(cancelled.generated_token_ids.begin(),cancelled.generated_token_ids.end(),
                        full.generated_token_ids.begin()))
-            throw std::runtime_error("Qwen4 long MTP4 cancelled prefix differs");
+            throw std::runtime_error("Qwen4 long MTP cancelled prefix differs");
 
         auto changed=long_input;
         changed[changed.size()-1024]=changed[changed.size()-1024]==9707?8948:9707;
         (void)run(changed,settings);
         equal({full,{}},{run(long_input,settings),{}});
-        std::cout<<"PASS Qwen4 long MTP4 refresh, committed counters, stop, cancellation and changed-input replay\n";
+        std::cout<<"PASS Qwen4 long MTP refresh, committed counters, stop, cancellation and changed-input replay\n";
         return;
     }
     const auto full=run(coding,request);
     if(full.finish_reason!=FinishReason::OutputLimit || full.generated_token_ids.size()!=continuation)
-        throw std::runtime_error("Qwen4 early MTP4 did not reach the full fixture output budget");
+        throw std::runtime_error("Qwen4 early MTP did not reach the full fixture output budget");
     // Capture requests use the ordinary native verifier while sharing the artifact and physical head layout.
     engine.debug_enable_logit_capture(true);
     const auto reference=run(coding,request);
     engine.debug_enable_logit_capture(false);
     if(reference.generated_token_ids!=full.generated_token_ids)
-        throw std::runtime_error("Qwen4 early MTP4 changed the retained 2K continuation");
+        throw std::runtime_error("Qwen4 early MTP changed the retained 2K continuation");
 
     auto stopped=request;
     const auto stop=full.generated_token_ids[2];
@@ -476,19 +487,19 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
     const auto actual=run(coding,stopped);
     if(actual.finish_reason!=FinishReason::StopToken ||
        !std::equal(actual.generated_token_ids.begin(),actual.generated_token_ids.end(),full.generated_token_ids.begin(),end))
-        throw std::runtime_error("Qwen4 early MTP4 stop licensed the wrong prefix");
+        throw std::runtime_error("Qwen4 early MTP stop licensed the wrong prefix");
 
     auto changed=coding;
     changed[1024]=coding[1024]==9707?8948:9707;
     auto short_request=request;
     short_request.execution.requested_output_tokens=32;
     const auto changed_result=run(changed,short_request);
-    for(unsigned budget:{1U,2U,5U,6U,7U}){
+    for(unsigned budget:{1U,2U,3U,4U,5U,6U,7U}){
         short_request.execution.requested_output_tokens=budget;
         const auto tail=run(changed,short_request);
         if(tail.finish_reason!=FinishReason::OutputLimit || tail.generated_token_ids.size()!=budget ||
            !std::equal(tail.generated_token_ids.begin(),tail.generated_token_ids.end(),changed_result.generated_token_ids.begin()))
-            throw std::runtime_error("Qwen4 early MTP4 short budget changed the committed prefix");
+            throw std::runtime_error("Qwen4 early MTP short budget changed the committed prefix");
     }
 
     const auto before=engine.runtime_stats();
@@ -499,7 +510,7 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
     if(cancelled.finish_reason!=FinishReason::Cancelled || cancelled.speculative.rounds<2 ||
        cancelled.generated_token_ids.size()>=continuation ||
        !std::equal(cancelled.generated_token_ids.begin(),cancelled.generated_token_ids.end(),full.generated_token_ids.begin()))
-        throw std::runtime_error("Qwen4 early MTP4 did not retire the cancelled prefix");
+        throw std::runtime_error("Qwen4 early MTP did not retire the cancelled prefix");
     if(options.qwen4_hcx_w16){
         // The ordinary and W16 requests can share the same graph capacity.
         // Populate both schedules, then replay both from their reset state.
@@ -520,8 +531,8 @@ void test_early_verifier(const char* artifact,const std::vector<TokenId>& coding
     if(beyond_short_window.finish_reason!=FinishReason::OutputLimit ||
        beyond_short_window.generated_token_ids.size()!=576 ||
        !std::equal(full.generated_token_ids.begin(),common_end,beyond_short_window.generated_token_ids.begin()))
-        throw std::runtime_error("Qwen4 early MTP4 did not preserve the prefix when crossing the short window");
-    std::cout<<"PASS Qwen4 TP4 early native MTP4 target IDs, counters, stopping, cancellation, changed input, tails and position 2560\n";
+        throw std::runtime_error("Qwen4 early MTP did not preserve the prefix when crossing the short window");
+    std::cout<<"PASS Qwen4 TP"<<ranks<<" early native MTP"<<drafts<<" target IDs, counters, stopping, cancellation, changed input, tails and position 2560\n";
 }
 }
 
@@ -554,9 +565,8 @@ int main(){
         const bool ram_evict=std::getenv("NINFER_QWEN4_RAM_KV_EVICTION")!=nullptr;
         if(ram_evict && !ram_cap)
             throw std::invalid_argument("Qwen4 RAM KV eviction needs an explicit GPU token cap");
-        if(ram_cap){
+        if(ram_cap && !std::getenv("NINFER_QWEN4_MTP4_EARLY_VERIFY")){
             if(ranks!=2 || (drafts!=0 && drafts!=4) ||
-               std::getenv("NINFER_QWEN4_MTP4_EARLY_VERIFY") ||
                std::getenv("NINFER_QWEN4_PREFIX_TEST"))
                 throw std::invalid_argument("Qwen4 RAM KV qualification requires TP2 text None/native MTP4");
             EngineOptions options;
@@ -584,7 +594,7 @@ int main(){
             return 0;
         }
         if(std::getenv("NINFER_QWEN4_MTP4_EARLY_VERIFY")){
-            if(ranks!=4 || drafts!=4)throw std::invalid_argument("early verifier qualification requires TP4 MTP4");
+            if((drafts!=3 && drafts!=4) || ram_evict)throw std::invalid_argument("early verifier qualification requires TP2/TP4 MTP3/4 without eviction");
             std::vector<TokenId> long_input;
             if(const char* path=std::getenv("NINFER_QWEN4_LONG_MTP4_INPUT_IDS")){
                 std::ifstream long_file(path);
@@ -592,7 +602,7 @@ int main(){
                 if(!long_file.eof() || long_input.size()!=85000)
                     throw std::invalid_argument("long MTP4 qualification requires exactly 85000 input IDs");
             }
-            test_early_verifier(artifact,coding,long_input);
+            test_early_verifier(ranks,drafts,artifact,coding,long_input);
             return 0;
         }
         std::vector<Observation> eager;

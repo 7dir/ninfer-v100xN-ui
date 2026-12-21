@@ -21,8 +21,8 @@ from urllib.request import ProxyHandler, build_opener
 
 if __package__:
     from .gui_cache import CacheMonitor
-    from .launcher_command import (QWEN4_DF2_PROFILES, QWEN4_RECOMMENDED, build_command, display_command,
-                                   qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
+    from .launcher_command import (QWEN4_DF2_PROFILES, QWEN4_RECOMMENDED, estimate_qwen4, build_command, display_command,
+                                   qwen4_backend_settings, qwen4_configuration, qwen4_defaults, qwen4_profile_artifact,
                                    runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from .launcher_configs import HARDWARE_PROFILES, hardware_configuration
     from .launcher_sampling import SAMPLING_LIMITS, validate_sampling
@@ -30,8 +30,8 @@ if __package__:
     from .launcher_resources import DEFAULT_RAM_RATIO, QUASAR_V3_ID, ram_kv_cap
 else:
     from gui_cache import CacheMonitor
-    from launcher_command import (QWEN4_DF2_PROFILES, QWEN4_RECOMMENDED, build_command, display_command,
-                                  qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
+    from launcher_command import (QWEN4_DF2_PROFILES, QWEN4_RECOMMENDED, estimate_qwen4, build_command, display_command,
+                                  qwen4_backend_settings, qwen4_configuration, qwen4_defaults, qwen4_profile_artifact,
                                   runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from launcher_configs import HARDWARE_PROFILES, hardware_configuration
     from launcher_sampling import SAMPLING_LIMITS, validate_sampling
@@ -85,13 +85,16 @@ PROFILES = {
     'q4-mtp3': Profile('Q4_K_M / TP2 / MTP3 / 180K', model='q4', chunk=4096, drafts=3),
 }
 MODEL_PROFILES = {'27b': '27B Qwen3.6 / Qwen3.8', '35b': '35B Qwen4 A3B'}
-QWEN4_PROFILES = {'native': 'Native QSA', 'tp2-mtp4': 'Experimental TP2 W16 MTP4',
+QWEN4_PROFILES = {'tp2-mtp4-bf16': 'Experimental TP2 MTP4 BF16 head 1M KVMem 280K GPU',
+                 'tp2-mtp4-1m': 'TP2 MTP4 1M KVMem 280K GPU', 'tp2-mtp3-1m': 'TP2 MTP3 1M KVMem 280K GPU',
+                 'tp4-mtp4-c8': 'TP4 MTP4 8 x 4096', 'native': 'Native QSA', 'tp2-mtp4': 'Experimental TP2 W16 MTP4',
                  'tp4-mtp4': 'Experimental TP4 MTP4',
                  'tp4-mtp4-frozen': 'TP4 frozen numerical profile / MTP4',
                  'tp4-adaptive-frozen': 'TP4 FC32 / adaptive MTP4 + DF2'}
 for name, (policy, lanes) in QWEN4_DF2_PROFILES.items():
     mode = 'DF2-7' if policy == 'fixed' else 'MTP4 + DF2-7 adaptive'
     QWEN4_PROFILES[name] = f'TP4 W16 / {mode} / {lanes} x {"4K" if lanes == 8 else "256K"}'
+QWEN4_PROFILES['computer-use'] = 'computer use'
 QWEN4_PROFILES = QWEN4_RECOMMENDED | {k: v for k, v in QWEN4_PROFILES.items() if k not in QWEN4_RECOMMENDED}
 COMMAND_FIELDS = {
     'max_context': 'context', 'prefill_chunk': 'chunk', 'spec': 'backend',
@@ -164,6 +167,7 @@ class Settings:
             if name not in QWEN4_PROFILES:
                 raise ValueError('This preset belongs to the 27B model')
             self.apply_command_settings(qwen4_configuration(name))
+            self.artifact = qwen4_profile_artifact(ROOT, name, self.artifact)
             return
         if name in HARDWARE_PROFILES:
             self.apply_hardware_profile(name)
@@ -221,7 +225,7 @@ class Settings:
                              {'api_key': self.api_key, 'vision_api_key': self.vision_api_key})
 
     def display_command(self) -> str:
-        return display_command(self.command())
+        return display_command(self.command(), settings=self.command_settings())
 
     def save(self, path: Path) -> None:
         data = asdict(self)
@@ -372,7 +376,7 @@ class Server:
             host = '[' + host.strip('[]') + ']'
         self.model_control = ModelControl(f'http://{host}:{settings.port}', settings.api_key)
         command = settings.command()
-        self.process = subprocess.Popen(command, cwd=ROOT, env=runtime_environment(ROOT, Path(command[0])),
+        self.process = subprocess.Popen(command, cwd=ROOT, env=runtime_environment(ROOT, Path(command[0]), settings.command_settings()),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True, encoding='utf-8', errors='replace')
         process = self.process
@@ -482,7 +486,7 @@ FIELDS = [
     ('draft_selection', 'DF2/MTP4 selection', ('fixed', 'acceptance', 'throughput', 'phase', 'phase-probe')),
     ('draft_selection_interval', 'Selection interval (committed tokens)', None),
     ('qwen4_short_dense_attention', 'DF2 short dense attention (fixed only)', (False, True)),
-    ('qwen4_df2_row_prefill', 'DF2 W16 row prefill (chunk > 256)', (False, True)),
+    ('qwen4_df2_row_prefill', 'DF2 or FC32 row prefill (chunk > 256)', (False, True)),
     ('qwen4_df2_long_context', 'Experimental DF2 long decode (fixed TP4/C1)', (False, True)),
     ('adaptive_mtp', 'Adaptive MTP drafts', (False, True)),
     ('optimized', 'Optimized draft head', (False, True)),
@@ -496,8 +500,8 @@ FIELDS = [
     ('long_attention', 'Long attention (Text/Vision)', (False, True)),
     ('esp_strength_percent', 'ESP strength % (0 off)', None),
     ('ram_kv', 'Experimental RAM-KV', (False, True)),
-    ('ram_window', 'RAM-KV GPU cap per request (0 auto)', None),
-    ('ram_ratio', 'RAM-KV context tokens per GPU token', None), ('ram_budget', 'RAM archive bytes', None),
+    ('ram_window', 'GPU resident budget (tokens, 0 auto)', None),
+    ('ram_ratio', 'Context per resident token', None), ('ram_budget', 'Host KV archive limit (bytes)', None),
     ('graphs', 'CUDA Graphs', (False, True)), ('prefix_reuse', 'Prefix cache', (False, True)),
     ('prefix_cache_tokens', 'History RAM tokens (0 disables branches)', None),
     ('thinking', 'Default thinking', (False, True)), ('greedy', 'Force greedy', (False, True)),
@@ -511,7 +515,7 @@ FIELDS = [
 ]
 QWEN4_FIELDS = [
     (key, 'FP16 fast decode' if key == 'fast_decode' else label,
-     choices)
+     ('gpu', 'cpu', 'gpu-tp4') if key == 'vision_device' else choices)
     for key, label, choices in FIELDS
     if key not in {'pp', 'pipeline_chunks', 'kv_dtype', 'adaptive_mtp',
                    'long_attention', 'esp_strength_percent'}
@@ -656,7 +660,15 @@ class Launcher:
                 return
 
     def show_command(self, screen) -> None:
-        self.show_lines(screen, 'Launch command (API key hidden)', [self.settings.display_command()])
+        lines = [self.settings.display_command()]
+        if self.settings.model_profile == '35b':
+            try:
+                sizes = estimate_qwen4(ROOT, self.settings.command_settings(), local_path(self.settings.binary))
+                for device, size in zip(self.settings.devices.split(','), sizes):
+                    lines.append(f'GPU {device}: {size.low / 2**30:.2f}–{size.high / 2**30:.2f} GiB')
+            except (OSError, ValueError, KeyError) as error:
+                lines.append(f'VRAM estimate unavailable: {error}')
+        self.show_lines(screen, 'Launch command (API key hidden)', lines)
 
     def show_experiments(self, screen) -> None:
         if self.settings.model_profile == '35b':
@@ -758,7 +770,7 @@ class Launcher:
         model = self.settings.model_profile
         selector = '[27B]  35B' if model == '27b' else ' 27B  [35B]'
         switch = 'locked while running' if self.server.running else 'f select model'
-        put(screen, 0, 1, f'NInfer V100 API launcher / Model {selector} / {switch}', curses.A_BOLD)
+        put(screen, 0, 1, f'fly / Model {selector} / {switch}', curses.A_BOLD)
         if model == '35b':
             profile = QWEN4_PROFILES.get(self.settings.qwen4_profile, self.settings.qwen4_profile)
         elif self.profile in PROFILES:
@@ -892,8 +904,6 @@ class Launcher:
                             value = getattr(self.settings, field)
                             index = choices.index(value) if value in choices else -1
                             setattr(self.settings, field, choices[(index + 1) % len(choices)])
-                            if qwen4 and field == 'ram_kv' and self.settings.ram_kv:
-                                self.settings.prefix_reuse = False
                             if field == 'vision' and self.settings.vision and not qwen4:
                                 self.settings.prefix_reuse = False
                                 if self.settings.vision_device != 'cpu':

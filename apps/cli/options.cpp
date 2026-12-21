@@ -130,7 +130,7 @@ std::string usage_text(const char* argv0) {
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
            "       [--raw-output] [--print-token-ids] [--no-thinking] [--thinking-budget N] [--ignore-eos]\n"
-           "       [--reasoning-effort low|medium|xhigh] [--vision] [--vision-device gpu|cpu] [--vision-max-tokens N]\n"
+           "       [--reasoning-effort low|medium|xhigh] [--vision] [--vision-device gpu|gpu-tp4|cpu] [--vision-max-tokens N]\n"
            "       [--no-cuda-graph]\n"
            "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
@@ -142,15 +142,16 @@ std::string usage_text(const char* argv0) {
            "--prefix-cache-tokens N: historical host KV budget, default 384000; 0 disables history.\n"
            "--volta-long-attention selects experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ.\n"
            "--volta-fast-decode selects experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8, or Qwen4 NVFP4 FP16 activations/FP32 compute; output may differ. With --lm-head-draft, QUASAR TP1 uses the first 65536 artifact proposal rows.\n"
-           "--qwen4-short-dense-attention enables experimental short dense attention on Qwen4 TP4 fixed DFlash2-7, TP4 MTP4 or text TP2 W16 MTP4 with --volta-fast-decode. Outputs may differ.\n"
-           "--qwen4-mtp4-draft-dense-attention  Experimental Qwen4 TP4 MTP4 head-local draft attention. Requires short dense attention. Outputs may differ.\n"
+           "--qwen4-short-dense-attention enables experimental short dense attention on Qwen4 TP4 fixed DFlash2-7, TP4 MTP3/4 or text/CPU Vision TP2 W16 MTP3/4 with --volta-fast-decode. Outputs may differ.\n"
+           "--qwen4-mtp4-draft-dense-attention  Experimental Qwen4 TP2/TP4 MTP3/4 head-local draft attention. Requires short dense attention. Outputs may differ.\n"
            "--qwen4-mtp4-target-dense-attention  Experimental Qwen4 TP4 MTP4 head-local target attention with FP32 partial sums. Requires short dense attention. Outputs may differ.\n"
-           "--qwen4-df2-row-prefill uses experimental TP4 DF2 row-sharded prefill above 256 tokens with W16 decode. Outputs can change.\n"
+           "--qwen4-df2-row-prefill uses experimental TP4 DF2 or long MTP3/4 row-sharded prefill above 256 tokens with W16 decode. Outputs can change.\n"
            "       --qwen4-df2-long-context enables TP4/C1 fixed DF2 W16 decode after prefill with independent long-query plans. Outputs can change.\n"
-           "--qwen4-hcx-w16 enables experimental W16 hyper-connections for Qwen4 TP2/TP4 MTP4 prompts through 2051 tokens; TP2 is text-only.\n"
-           "--qwen4-mtp4-long-context  Experimental Qwen4 TP4 long-context MTP4. Requires W16 and early verification. Outputs may differ.\n"
-           "--qwen4-mtp4-early-verify enables experimental early verification and proposal reranking for Qwen4 N8/K16 TP4 MTP4 with short dense attention and --lm-head-draft. Greedy prompts up to 2051 tokens are eligible.\n"
-           "--ram-kv-window enables approximate RAM-KV retrieval (SM70 27B None/MTP or Qwen4 TP2 Text/CPU Vision None/MTP); auto derives the GPU cap from --max-context. CPU Vision uses the complete resident window on 27B TP1/TP2 PP1.\n"
+           "--qwen4-hcx-w16 enables experimental W16 hyper-connections for Qwen4 TP2/TP4 MTP3/4 prompts through 2051 tokens; TP2 supports text and CPU Vision.\n"
+           "--qwen4-mtp4-long-context  Experimental Qwen4 TP2/TP4 long-context MTP3/4. Requires W16 and early verification. Outputs may differ.\n"
+           "--qwen4-mtp4-early-verify enables experimental early verification and proposal reranking for Qwen4 N8/K16 TP2/TP4 MTP3/4 with short dense attention and --lm-head-draft. Greedy prompts up to 2051 tokens are eligible.\n"
+           "--ram-kv-window enables approximate RAM-KV retrieval (SM70 27B None/MTP or Qwen4 TP2 Text/CPU Vision None/MTP); auto bounds the window by context and ratio. CPU Vision uses the complete resident window on 27B TP1/TP2 PP1.\n"
+           "       Qwen4 TP2 W16 --ram-kv-window auto fits both GPUs with 160 MiB headroom unless --kv-capacity is set.\n"
            "--ram-kv-ratio sets context tokens per GPU token (default 1.7).\n"
            "It changes long-history attention. Default archive budget: 32000000000 bytes; not a process RSS cap.\n"
            "--qwen4-vision-max-item-tokens N bounds one image/video tower workspace (1..32768).\n"
@@ -158,7 +159,7 @@ std::string usage_text(const char* argv0) {
            "independently of text context; smaller budgets reduce reserved Vision memory.\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
-           " MiB of sizing headroom.\n"
+           " MiB of sizing headroom by default (160 MiB for Qwen4 TP2 W16 complete GPU KV).\n"
            "Sampling defaults come from the loaded model and thinking mode; flags override "
            "individual fields.\n"
            "--tp selects the tensor-parallel degree (default 1); --tp 2 splits the model across "
@@ -306,8 +307,9 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--vision-device") {
             const std::string selected = value(arg);
             if (selected == "gpu") { options.vision_device = VisionDevice::Gpu; }
+            else if (selected == "gpu-tp4") { options.vision_device = VisionDevice::GpuTP4; }
             else if (selected == "cpu") { options.vision_device = VisionDevice::Cpu; }
-            else { throw std::invalid_argument("--vision-device must be gpu or cpu"); }
+            else { throw std::invalid_argument("--vision-device must be gpu, gpu-tp4 or cpu"); }
         } else if (arg == "--qwen4-vision-max-item-tokens") {
             options.qwen4_vision_max_item_tokens = parse_u32(value(arg), "qwen4-vision-max-item-tokens");
         } else if (arg == "--vision-max-tokens") {
@@ -361,7 +363,11 @@ Options parse_options(int argc, char** argv) {
             options.pp == 2 ? options.pipeline_chunks : 1U);
         options.ram_kv.gpu_tokens = options.ram_kv.resident_window(options.max_context, minimum);
     }
-    if (!kv_capacity_explicit) {
+    if (options.qwen4_hcx_w16 && options.tp == 2 &&
+        ((ram_kv_auto && !kv_capacity_explicit) ||
+         (!options.ram_kv.gpu_tokens && kv_capacity_explicit && options.kv_capacity.mode == KvCapacityMode::Automatic))) {
+        options.kv_capacity = KvCapacityPolicy::automatic(160ULL << 20);
+    } else if (!kv_capacity_explicit) {
         options.kv_capacity = KvCapacityPolicy::explicit_capacity(
             options.ram_kv.gpu_tokens != 0 ? options.ram_kv.gpu_tokens : options.max_context);
     }
@@ -391,7 +397,7 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--kv-capacity must be at least --max-context");
     }
     product::validate_speculative_cli_options(options.speculative);
-    if (!options.enable_vision && options.vision_device == VisionDevice::Cpu) {
+    if (!options.enable_vision && options.vision_device != VisionDevice::Gpu) {
         throw std::invalid_argument("--vision-device cpu requires --vision");
     }
     if (options.qwen4_vision_max_item_tokens == 0 || options.qwen4_vision_max_item_tokens > kMaximumVisionTokenBudget) {
@@ -399,9 +405,6 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.vision_max_tokens == 0 || options.vision_max_tokens > kMaximumQwen4VisionTokenBudget) {
         throw std::invalid_argument("--vision-max-tokens must be in [1,65536]; the selected target may impose a lower limit");
-    }
-    if (options.speculative.backend == SpeculativeBackend::DFlash && options.enable_vision) {
-        throw std::invalid_argument("--spec dflash cannot be combined with --vision");
     }
     if (!options.enable_thinking && options.reasoning_effort) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");

@@ -77,14 +77,14 @@ __device__ __forceinline__ uint4 decode_fp16_pair(const std::int8_t* codes,const
                       restore(__byte_perm(hi,exponent,0x4342),scale));
 }
 
-template<int Splits, bool PerQuery>
+template<int Splits, bool PerQuery, int Heads=4>
 __global__ __launch_bounds__(256,2) void long_head_local(LongHeadLocalArgs a) {
   if constexpr(PerQuery){
     const int token=blockIdx.z;
-    a.q+=token*4*D;a.output+=token*4*D;
+    a.q+=token*gridDim.x*D;a.output+=token*gridDim.x*D;
     a.plan+=token*selected_page4_stride;
-    a.partial+=token*4*Splits*D;
-    a.stats+=token*4*Splits;
+    a.partial+=token*gridDim.x*Splits*D;
+    a.stats+=token*gridDim.x*Splits;
     a.tokens=1;
   }
   __shared__ LongHeadLocalSmem sm;
@@ -126,7 +126,7 @@ __global__ __launch_bounds__(256,2) void long_head_local(LongHeadLocalArgs a) {
   uint4 q2 = make_uint4(0, 0, 0, 0), q3 = make_uint4(0, 0, 0, 0);
   if (in_quad < nt) {
     const half* qp =
-        a.q + (in_quad * 4 + qh) * D + d_off;
+        a.q + (in_quad * Heads + qh) * D + d_off;
     if ((reinterpret_cast<uintptr_t>(qp) & 15u) == 0) {
       q0 = __ldg(reinterpret_cast<const uint4*>(qp + 0));
       q1 = __ldg(reinterpret_cast<const uint4*>(qp + 8));
@@ -306,14 +306,15 @@ __global__ __launch_bounds__(256,2) void long_head_local(LongHeadLocalArgs a) {
     }
   }
 }
-template<int Splits, bool PerQuery>
+template<int Splits, bool PerQuery, int Heads=4>
 __global__ void merge_long_head_local(LongHeadLocalArgs a) {
     if constexpr(PerQuery){
         const int query=blockIdx.z;
-        a.output+=query*4*D;
+        a.output+=query*gridDim.x*D;
+        if(a.gate)a.gate+=query*gridDim.x*D;
         a.plan+=query*selected_page4_stride;
-        a.partial+=query*4*Splits*D;
-        a.stats+=query*4*Splits;
+        a.partial+=query*gridDim.x*Splits*D;
+        a.stats+=query*gridDim.x*Splits;
         a.tokens=1;
     }
     const int head=blockIdx.x,token=blockIdx.y,d=threadIdx.x;
@@ -347,7 +348,7 @@ __global__ void merge_long_head_local(LongHeadLocalArgs a) {
             sum=fmaf(weight,values[split*D+d],sum);
         }
     }
-    const int at=(token*4+head)*D+d;
+    const int at=(token*Heads+head)*D+d;
     half value=__float2half_rn(sum*inverse);
     if(a.gate)value=__double2half(double(__half2float(value))/(1.+exp(-double(__half2float(a.gate[at])))));
     a.output[at]=value;

@@ -88,7 +88,7 @@ __global__ void publish(const half* embedding, const float* residual, const floa
     half value = carrier[word];
     const float delta = residual[word] * scale;
     if (delta != 0) value = __double2half(double(__half2float(value)) + delta);
-    carrier[word] = __float2half(__half2float(value) + __half2float(embedding[index]));
+    carrier[word] = __float2half(__half2float(value) + __half2float(embedding[(stream / streams) * width + index]));
 }
 
 bool matrix(const Tensor& tensor, DType type, int columns) {
@@ -100,19 +100,22 @@ bool matrix(const Tensor& tensor, DType type, int columns) {
 void mtp_hidden_fc_residual(const Tensor& normalized, const Tensor& embedding,
     const Tensor& down, const Tensor& up_transposed, float gain,
     Tensor& carrier, WorkspaceArena& workspace, cudaStream_t stream) {
-    if (!matrix(normalized, DType::FP16, streams) || !matrix(embedding, DType::FP16, 1) ||
-        !matrix(carrier, DType::FP16, streams) || !matrix(down, DType::FP32, rank) ||
+    const int tokens = embedding.ne[1];
+    const int columns = streams * tokens;
+    if ((tokens != 1 && tokens != 8) || !matrix(normalized, DType::FP16, columns) ||
+        !matrix(embedding, DType::FP16, tokens) ||
+        !matrix(carrier, DType::FP16, columns) || !matrix(down, DType::FP32, rank) ||
         !matrix(up_transposed, DType::FP32, rank) || !std::isfinite(gain)) {
         throw std::invalid_argument("MTP hidden FC residual requires H2048 FP16 rows and rank-32 FP32 factors");
     }
     auto scope = workspace.scope();
-    auto* latent = static_cast<float*>(workspace.alloc(DType::FP32, {rank, streams}).data);
-    auto* residual = static_cast<float*>(workspace.alloc(DType::FP32, {width, streams}).data);
-    auto* norms = static_cast<float2*>(workspace.alloc(DType::FP32, {2, tiles, streams}).data);
+    auto* latent = static_cast<float*>(workspace.alloc(DType::FP32, {rank, columns}).data);
+    auto* residual = static_cast<float*>(workspace.alloc(DType::FP32, {width, columns}).data);
+    auto* norms = static_cast<float2*>(workspace.alloc(DType::FP32, {2, tiles, columns}).data);
     const auto* input = static_cast<const half*>(normalized.data);
     auto* output = static_cast<half*>(carrier.data);
-    const dim3 epilogue(tiles, streams);
-    project_down<<<dim3(rank, streams), threads, 0, stream>>>(input, static_cast<const float*>(down.data), latent);
+    const dim3 epilogue(tiles, columns);
+    project_down<<<dim3(rank, columns), threads, 0, stream>>>(input, static_cast<const float*>(down.data), latent);
     project_up<<<epilogue, threads, 0, stream>>>(latent, static_cast<const float*>(up_transposed.data), output, gain,
         residual, norms);
     publish<<<epilogue, threads, 0, stream>>>(static_cast<const half*>(embedding.data), residual, norms, output);

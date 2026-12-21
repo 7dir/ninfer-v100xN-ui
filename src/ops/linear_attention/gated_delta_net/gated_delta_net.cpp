@@ -316,11 +316,12 @@ void gdn_commit_batch(const GdnCommitBatch& lanes,const Tensor& counts,cudaStrea
 void gdn_record_norm_batch(const GdnRecordBatch& lanes,float scale,const Tensor& gain,float eps,cudaStream_t stream){
     require_short_replay_tensor(gain,DType::BF16,128,1,1,1,"gain",2);
     if(!std::isfinite(eps) || eps<=0)throw std::invalid_argument("invalid GDN norm epsilon");
+    const int tokens=lanes.front().v.ne[2];
     for(const auto& a:lanes){
         validate_record(a.q,a.k,a.v,a.g,a.beta,scale,a.states,a.initial,a.record,a.out);
-        if(a.v.ne[1]!=8 || a.v.ne[2]!=8)throw std::invalid_argument("expected TP4 T8 GDN lanes");
-        require_short_replay_tensor(a.gate,DType::FP16,128,8,8,1,"gate",2);
-        require_short_replay_tensor(a.norm,DType::FP16,128,8,8,1,"norm",2);
+        if(a.v.ne[1]!=8 || a.v.ne[2]!=tokens || (tokens!=5 && tokens!=8))throw std::invalid_argument("expected uniform TP4 T5 or T8 GDN lanes");
+        require_short_replay_tensor(a.gate,DType::FP16,128,8,tokens,1,"gate",2);
+        require_short_replay_tensor(a.norm,DType::FP16,128,8,tokens,1,"norm",2);
     }
     detail::gated_delta_net::launch_record_batch(lanes,scale,stream);
     detail::launch_gdn_norm_batch(lanes,gain,eps,stream);

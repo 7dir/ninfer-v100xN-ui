@@ -229,7 +229,8 @@ __global__ __launch_bounds__(512, 1) void mix_hc(Args a) {
 
         struct {
             alignas(16) half input[max_rows][latent_width + 8];
-            alignas(16) float up[8][max_rows][33];
+            // Publish both local parents at one block barrier.
+            alignas(16) float up[local_parents][8][max_rows][33];
         } activation;
     } shared;
 
@@ -485,12 +486,15 @@ __global__ __launch_bounds__(512, 1) void mix_hc(Args a) {
                 const int row = (element & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
                 const int col =
                     quad * 8 + (element & 1) + (((lane >> 1) & 1) << 1) + ((element >> 2) << 2);
-                shared.activation.up[worker][row][col] = acc[element];
+                shared.activation.up[parent][worker][row][col] = acc[element];
             }
         }
-        __syncthreads();
+    }
+    __syncthreads();
+#    pragma unroll
+    for (int parent = 0; parent < local_parents; ++parent) {
         if (warp < rows) {
-            const auto& p = shared.activation.up;
+            const auto& p = shared.activation.up[parent];
             const float logit =
                 (p[0][warp][lane] + p[1][warp][lane]) + (p[2][warp][lane] + p[3][warp][lane]) +
                 (p[4][warp][lane] + p[5][warp][lane]) + (p[6][warp][lane] + p[7][warp][lane]);

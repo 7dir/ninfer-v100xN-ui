@@ -20,6 +20,7 @@
 #include <utility>
 
 #include <fcntl.h>
+#include <cstdlib>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -211,7 +212,11 @@ public:
         size_ = image_->size();
     }
     explicit MappedFile(const std::filesystem::path& path) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        // Network block storage can be slower than rereading the same aligned
+        // extents from the kernel page cache. Keep direct I/O on local builds.
+        const char* cached = std::getenv("NINFER_CACHE_WEIGHTS");
+        const int io = cached && std::string_view(cached) == "1" ? 0 : O_DIRECT;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | io);
         if (fd < 0) {
             throw std::system_error(errno, std::generic_category(), "open " + path.string());
         }

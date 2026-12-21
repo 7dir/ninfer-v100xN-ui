@@ -101,6 +101,8 @@ struct ModelResidency {
     std::size_t active_requests = 0;
 };
 
+EngineOptions make_engine_options(const ServeOptions& options);
+
 class GenerationService {
 public:
     explicit GenerationService(ServeOptions options, LoadProgress load_progress = {});
@@ -123,10 +125,18 @@ public:
     void offload_to_memory();
     void load_from_memory();
 
+    struct Live {
+        std::shared_ptr<RequestLifetime> lifetime;
+        LiveSession session;
+    };
+    Live open_live()const;
+    ninfer::PreparedPrompt stage_live(const Live&,const GenerationRequest&,const ServeOptions&,std::function<bool()>)const;
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& req,
-                                          std::function<bool()> is_cancelled = {}) const;
+                                          std::function<bool()> is_cancelled = {},
+                                          const ServeOptions* defaults = nullptr) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
-                                          std::function<bool()> is_cancelled = {}) const;
+                                          std::function<bool()> is_cancelled = {},
+                                          const ServeOptions* defaults = nullptr) const;
 
     // Consumes prepared.generation. A PreparedRequest is single-use.
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,

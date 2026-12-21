@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "core/paged_kv_cache.h"
 #include "targets/qwen4_35b_a3b/impl/model_view.h"
 
 #include <memory>
@@ -18,7 +19,7 @@ namespace ninfer::targets::qwen4_35b_a3b {
 class PreparedPrompt;
 
 struct DecoderMemory {
-    std::size_t persistent=0,prepared=0,prefill_packets=0,workspace=0,ple_workspace=0,vision_workspace=0,kv=0,gdn=0;
+    std::size_t persistent=0,prepared=0,prefill_packets=0,workspace=0,ple_workspace=0,vision_workspace=0,live_workspace=0,kv=0,gdn=0;
     std::size_t ram_archive=0,external_features=0;
     std::array<std::size_t,4> companion_persistent{},companion_workspace{};
     DecoderMemory for_lanes(std::size_t count)const noexcept{
@@ -29,7 +30,7 @@ struct DecoderMemory {
         return all;
     }
     std::size_t workspace_capacity()const noexcept{
-        return workspace+ple_workspace+vision_workspace+*std::max_element(companion_workspace.begin(),companion_workspace.end());
+        return workspace+ple_workspace+vision_workspace+live_workspace+*std::max_element(companion_workspace.begin(),companion_workspace.end());
     }
     std::size_t total()const noexcept{
         return persistent+prepared+prefill_packets+workspace_capacity()+kv+external_features+
@@ -45,7 +46,7 @@ DecoderMemory plan_decoder_memory(int ranks,int context,int prefill_chunk,bool m
                                   bool overlap_short_verifier=false,bool early_verify=false,bool hcx_w16=false,bool mtp_draft_dense_attention=false,
                                   bool mtp_target_dense_attention=false,bool long_mtp4=false,int vision_max_tokens=0,
                                   bool fast_decode=false,const RamKvOptions& ram_kv={},bool optimized_proposals=false,int vision_max_item_tokens=kMaximumVisionTokenBudget,bool cpu_vision=false,
-                                  bool dflash_resources=false,bool long_df2=false);
+                                  bool dflash_resources=false,bool long_df2=false,bool parallel_vision=false,bool host_estimate=false,bool mtp_batch=false);
 
 // Qwen4-owned text execution/state boundary. This is an Engine implementation
 // component, not a second product inference API. The immutable materialized
@@ -57,7 +58,7 @@ public:
                 bool short_dense_attention=false,bool overlap_short_verifier=false,bool early_verify=false,bool hcx_w16=false,bool mtp_draft_dense_attention=false,
                 bool mtp_target_dense_attention=false,bool long_mtp4=false,int vision_max_tokens=0,
                 const RamKvOptions& ram_kv={},int vision_max_item_tokens=kMaximumVisionTokenBudget,bool cpu_vision=false,
-                bool dflash_resources=false,const TextDecoder* shared=nullptr,bool row_prefill=false,bool long_df2=false);
+                bool dflash_resources=false,const TextDecoder* shared=nullptr,bool row_prefill=false,bool long_df2=false,bool mtp_batch=false);
     ~TextDecoder();
     TextDecoder(const TextDecoder&)=delete;
     TextDecoder& operator=(const TextDecoder&)=delete;
@@ -65,19 +66,25 @@ public:
     // schedules execute sequentially and retain the same stream lifetimes.
     [[nodiscard]] const ops::PeerEvents& peer_events()const;
 
-    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false);
+    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false,bool media=false);
     // Install media/positions before prefill. A verified cached frontier may
     // retain embeddings for complete matching media items already on the GPU.
     void set_vision(const PreparedPrompt& prompt,std::size_t cached_tokens=0);
-    [[nodiscard]] bool prefix_prefill_compatible(std::size_t old_prompt,std::size_t new_prompt)const noexcept;
+    [[nodiscard]] bool prefix_prefill_compatible(std::size_t old_prompt,std::size_t new_prompt,bool media=false)const noexcept;
     [[nodiscard]] std::size_t prefix_checkpoint_bytes()const;
+    struct RamPrefix {
+        PagedKVAllocation::RamMapping mapping;
+        int rank_frontier=-1;
+    };
+    [[nodiscard]] RamPrefix ram_prefix()const;
+    void restore_ram_prefix(const RamPrefix& prefix,bool replay);
     // The target distribution is saved before MTP overwrites the logit buffer.
     std::vector<std::byte> archive_prefix(int begin,int end);
     void replay_prefix(int begin,int end,std::span<const std::byte> data);
     void save_prefix_target_logits(std::span<std::byte> image);
-    void save_prefix_checkpoint(std::span<std::byte> image);
+    void save_prefix_checkpoint(std::span<std::byte> image,const std::byte* identity=nullptr);
     void restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,
-                                   std::span<const std::int32_t> prompt,bool greedy_without_logits);
+                                   std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media=false);
     // An exact prompt hit must resample against the saved target head before
     // switching to the saved draft distribution for the matching lookahead.
     void restore_prefix_draft(std::span<const std::byte> image);
@@ -97,6 +104,9 @@ public:
     // The caller submits producers on execution.primary().stream and retains the
     // source through this call. Admits 1..8 only with DFlash resources enabled.
     // Returns proposals and exact full-vocabulary winners in one publication.
+    bool can_pack_mtp4()const noexcept;
+    static std::array<SpeculativeVerification,8> verify_mtp4_batch(
+        const std::array<TextDecoder*,8>& lanes,const std::array<int,8>& anchors);
     bool can_pack_external()const noexcept;
     bool dense_external_block()const noexcept;
     static std::array<SpeculativeVerification,8> verify_external_batch(
@@ -114,15 +124,15 @@ public:
     static std::array<Tensor,8> project_draft_batch(const std::array<TextDecoder*,8>&,const std::array<Tensor,8>&);
     [[nodiscard]] Tensor project_external_head(const Tensor& rank0_hidden);
     // The caller must join the shared rank streams before publishing completion.
-    // The lane order must match verify_external_batch. All eight target
+    // The lane order must match the packed verifier. All eight target
     // histories retire before optional shifted MTP inputs reuse their storage.
-    struct ExternalAlignment {
+    struct VerifierAlignment {
         std::span<const std::int32_t> shifted_ids;
         bool continuing=false,history_only=false;
     };
-    static void commit_external_batch(const std::array<TextDecoder*,8>& lanes,
+    static void commit_verifier_batch(const std::array<TextDecoder*,8>& lanes,
         const std::array<int,8>& counts,const std::function<void()>& append,
-        std::span<const ExternalAlignment> alignments={});
+        std::span<const VerifierAlignment> alignments={});
     void enqueue_external_commit(int accepted,const std::function<void()>& append);
     void commit(int accepted,const std::function<void()>& append={});
     // Native MTP uses target HC[p] and embedding(token[p+1]) at position p.

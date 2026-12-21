@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 
 #include <array>
+#include <span>
 #include <cuda_runtime_api.h>
 
 namespace ninfer { struct ExecutionContext; }
@@ -76,10 +77,12 @@ void gated_residual_mix_w16_tp4(const std::array<GatedResidualW16Batch,4>& ranks
     GatedResidualW16Branch branch_kind,bool input_is_multiplier,float epsilon,
     const ExecutionContext& execution);
 
-// Process eight independent T8 lanes in one resident grid per rank.
-// All lanes have private residual, packet and barrier storage.
+// Process eight independent T5 or two to eight T8 lanes in one resident grid per rank.
+// Activations remain private. T5 uses shared layer weights, uniform branch
+// presence per rank and five packed tiles, each with the packet ring and
+// barrier storage of the corresponding first five lanes. Each T8 tile uses its own scratch.
 using GatedResidualW16Lanes=std::array<std::array<GatedResidualW16Batch,4>,8>;
-void gated_residual_mix_w16_lanes(const GatedResidualW16Lanes& lanes,
+void gated_residual_mix_w16_lanes(std::span<const std::array<GatedResidualW16Batch,4>> lanes,
     GatedResidualW16Branch branch_kind,bool input_is_multiplier,float epsilon,
     const ExecutionContext& execution);
 

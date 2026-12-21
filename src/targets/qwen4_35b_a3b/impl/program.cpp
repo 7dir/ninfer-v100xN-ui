@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <future>
+#include <cstring>
 #include <stdexcept>
 
 namespace ninfer::targets::qwen4_35b_a3b {
@@ -20,6 +22,7 @@ struct PrefixCheckpoint {
     std::size_t frontier=0;
     TokenId next=-1;
     bool greedy_tail=false;
+    TextDecoder::RamPrefix ram;
     std::shared_ptr<std::byte[]> image;
     std::shared_ptr<std::byte[]> ring;
     // Materialized only on a fork. Paths share the same immutable edges.
@@ -90,9 +93,16 @@ std::size_t sampling_workspace(){
 }
 Tensor matrix(const Tensor& backing,int rows,int columns){return Tensor(backing.data,backing.dtype,{rows,columns});}
 }
+bool requests_mtp_batch(const EngineOptions& options)noexcept{
+    return options.tp==4 && options.max_concurrency==8 && options.prefill_chunk>=128 &&
+        options.speculative.backend==SpeculativeBackend::Mtp && options.speculative.draft_tokens==4 &&
+        options.qwen4_mtp4_early_verify && options.qwen4_hcx_w16 && options.qwen4_short_dense_attention &&
+        options.use_cuda_graph && options.volta_fast_decode;
+}
 bool requests_short_verifier_overlap(const EngineOptions& options,int ranks)noexcept{
     return ranks==4 && options.volta_fast_decode && options.use_cuda_graph &&
-        ((options.speculative.backend==SpeculativeBackend::Mtp && options.speculative.draft_tokens==4) ||
+        ((options.speculative.backend==SpeculativeBackend::Mtp &&
+          (options.speculative.draft_tokens==4 || (options.speculative.draft_tokens==3 && options.qwen4_mtp4_early_verify))) ||
          (options.speculative.selection_policy!=DraftSelectionPolicy::Fixed && options.qwen4_mtp4_long_context));
 }
 class Program::Impl {
@@ -107,7 +117,7 @@ public:
              options.qwen4_mtp4_early_verify,options.qwen4_hcx_w16,options.qwen4_mtp4_draft_dense_attention,
              options.qwen4_mtp4_target_dense_attention,options.qwen4_mtp4_long_context,
              options.enable_vision?options.vision_max_tokens:0,options.ram_kv,options.qwen4_vision_max_item_tokens,options.vision_device==VisionDevice::Cpu,
-             options.speculative.backend==SpeculativeBackend::DFlash,shared?&shared->decoder:nullptr,options.qwen4_df2_row_prefill,options.qwen4_df2_long_context),weight_bytes(weight_bytes),
+             options.speculative.backend==SpeculativeBackend::DFlash,shared?&shared->decoder:nullptr,options.qwen4_df2_row_prefill,options.qwen4_df2_long_context,requests_mtp_batch(options)),weight_bytes(weight_bytes),
          layout(decoder.memory_layout()),host_vision(std::move(host_weights)),
          selection(options.speculative.selection_policy,options.speculative.selection_interval,options.max_concurrency==1){
         CUDA_CHECK(cudaSetDevice(execution.primary().device));
@@ -115,6 +125,8 @@ public:
         sampling=std::make_unique<DeviceArena>(builder.peak_bytes());b=allocate_sampling(*sampling);
         workspace=std::make_unique<DeviceArena>(sampling_workspace());
         mtp=options.speculative.backend==SpeculativeBackend::Mtp || options.speculative.selection_policy!=DraftSelectionPolicy::Fixed;
+        if(options.max_concurrency==1 && !options.ram_kv.gpu_tokens && options.tp==4)
+            transfer=std::make_unique<PinnedHostBuffer>(decoder.prefix_checkpoint_bytes());
         if(options.speculative.backend==SpeculativeBackend::DFlash){
             const int attention_rank=DFlash::attention_owner(lane,options.max_concurrency,
                 options.use_cuda_graph,options.qwen4_hcx_w16);
@@ -134,6 +146,13 @@ public:
             draft=std::make_unique<DFlash>(companion_weights,weights[0].embedding,execution,
                 decoder.peer_events(),persistent,scratch,options.use_cuda_graph,attention_rank);
         }
+    }
+    // A single pinned transfer image per single-request program. Host
+    // checkpoint archives stay pageable. Join before reuse or restoration.
+    std::unique_ptr<PinnedHostBuffer> transfer;
+    std::future<void> archive_copy;
+    void join_archive(){
+        if(archive_copy.valid())archive_copy.get();
     }
     void primary()const{CUDA_CHECK(cudaSetDevice(execution.primary().device));}
     cudaStream_t stream()const{return execution.primary().stream;}
@@ -218,7 +237,7 @@ public:
     std::size_t match_path(const PreparedPrompt& next,const runtime::ResolvedExecutionOptions& execution_options,
                            const std::vector<TokenId>& ids,const PrefixIdentity& identity,
                            const std::vector<PrefixCheckpoint>& path)const{
-        if(ids.empty() || !decoder.prefix_prefill_compatible(ids.size(),next.ids.size()))return 0;
+        if(ids.empty() || !decoder.prefix_prefill_compatible(ids.size(),next.ids.size(),next.has_media()))return 0;
         const auto [left,right]=std::mismatch(ids.begin(),ids.end(),next.ids.begin(),next.ids.end());
         const auto shared=identity.matching(next,static_cast<std::size_t>(left-ids.begin()));
         for(auto it=path.rbegin();it!=path.rend();++it){
@@ -229,7 +248,7 @@ public:
         return 0;
     }
     std::size_t prefix_match(const PreparedPrompt& next,const runtime::ResolvedExecutionOptions& exec)const{
-        if(options.ram_kv.gpu_tokens || !exec.allow_prefix_reuse || !next.reusable_prefix)return 0;
+        if(!exec.allow_prefix_reuse || !next.reusable_prefix)return 0;
         auto best=match_path(next,exec,retained_ids,retained_identity,checkpoints);
         for(const auto& branch:branches){
             if(best==next.ids.size())break;
@@ -322,10 +341,11 @@ public:
                 // The new first edge now starts at the root.
                 if(!checkpoints.empty())checkpoints.front().edge.reset();
             }
+            join_archive();
             checkpoint.image=std::make_shared_for_overwrite<std::byte[]>(prefix_image_bytes);
             checkpoint.frontier=end;
             checkpoint.greedy_tail=final && host_config.temperature<=0;
-            decoder.save_prefix_target_logits(std::span(checkpoint.image.get(),prefix_image_bytes));
+            decoder.save_prefix_target_logits({transfer?static_cast<std::byte*>(transfer->data()):checkpoint.image.get(),prefix_image_bytes});
         }
         if(final)anchor=sample(prompt.ids.size(),ops::kSamplePurposePrefill);
         if(mtp){
@@ -335,7 +355,14 @@ public:
             checkpoint.next=next;
         }
         if(checkpoint.image){
-            decoder.save_prefix_checkpoint(std::span(checkpoint.image.get(),prefix_image_bytes));
+            auto* staging=transfer?static_cast<std::byte*>(transfer->data()):checkpoint.image.get();
+            if(options.ram_kv.gpu_tokens)checkpoint.ram=decoder.ram_prefix();
+            decoder.save_prefix_checkpoint({staging,prefix_image_bytes},checkpoint.image.get());
+            if(transfer){
+                archive_copy=std::async(std::launch::async,[staging,image=checkpoint.image,bytes=prefix_image_bytes]{
+                    std::memcpy(image.get(),staging,bytes);
+                });
+            }
             if(draft){
                 checkpoint.ring=std::make_shared_for_overwrite<std::byte[]>(DFlash::prefix_bytes);
                 draft->save_prefix({checkpoint.ring.get(),DFlash::prefix_bytes},end);
@@ -392,17 +419,164 @@ public:
     VisionCache cpu_images;
     std::shared_ptr<const HostVisionWeights> host_vision;
 };
+class Program::LiveVision {
+    ExecutionContext streams;
+    ops::PeerEvents events;
+    std::array<std::unique_ptr<DeviceArena>,4> scratch;
+    std::array<VisionWeights,4> tower;
+    VisionCache cache;
+    std::mutex lock;
+public:
+    LiveVision(std::span<const ModelView> weights,const ExecutionContext& parent,std::size_t bytes)
+        :streams(std::vector<int>{parent.dev[0]->device,parent.dev[1]->device,
+                                  parent.dev[2]->device,parent.dev[3]->device}),
+         events(streams,ops::enable_peer_access(streams)){
+        for(int r=3;r>=0;--r){
+            CUDA_CHECK(cudaSetDevice(streams.dev[r]->device));
+            scratch[r]=std::make_unique<DeviceArena>(bytes);
+            tower[r]=weights[r].vision.value();
+        }
+    }
+    void stage(VisionItem& item,const PreparationControl& control){
+        const auto [t,h,w]=item.grid;
+        const int n=h*w/VisionConfig::merge_area;
+        if(item.kind!=MediaKind::Image || t!=1 || n<1 || n>live_frame_limit ||
+           (!item.selected_rows.empty() && n<96))return;
+        std::lock_guard guard(lock);
+        if(control.cancellation.requested())throw RequestError(RequestErrorKind::Cancelled,"live frame cancelled");
+        if(control.deadline!=Clock::time_point{} && Clock::now()>=control.deadline)
+            throw RequestError(RequestErrorKind::QueueTimeout,"live frame expired");
+        if(auto hit=cache.lookup(item))item.host_embeddings=*hit;
+        else{
+            VisionTeam team{streams,events};
+            for(int r=0;r<4;++r){
+                team.weights[r]=&tower[r];
+                team.arenas[r]=scratch[r].get();
+            }
+            CUDA_CHECK(cudaSetDevice(streams.primary().device));
+            auto scope=scratch[0]->scope();
+            auto out=scratch[0]->alloc(DType::BF16,{VisionConfig::output_hidden,n});
+            item.host_embeddings.resize(out.bytes()/sizeof(std::uint16_t));
+            const auto* delta=std::getenv("NINFER_QWEN4_DELTA");
+            if(n>=96)encode_vision_parallel(team,item.patches,item.grid,out);
+            else encode_vision(tower[0],item.patches,item.grid,*scratch[0],out,streams.primary().stream,
+                               delta && std::string_view(delta)=="1");
+            CUDA_CHECK(cudaMemcpyAsync(item.host_embeddings.data(),out.data,out.bytes(),
+                                       cudaMemcpyDeviceToHost,streams.primary().stream));
+            streams.primary().synchronize();
+            cache.save(item,item.host_embeddings);
+        }
+        item.patches={};
+        item.storage.reset();
+    }
+};
+
 Program::Program(std::span<const ModelView> weights,ExecutionContext& execution,const EngineOptions& options,
     std::uint32_t capacity,std::size_t weight_bytes,std::shared_ptr<const HostVisionWeights> host_vision)
 {
+    if(options.enable_vision && options.vision_device==VisionDevice::GpuTP4 && live_vision_bytes())
+        live_=std::make_unique<LiveVision>(weights,execution,live_vision_bytes());
     lanes_.reserve(options.max_concurrency);
     for(std::uint32_t i=0;i<options.max_concurrency;++i)
         lanes_.push_back(std::make_unique<Impl>(weights,execution,options,capacity,weight_bytes,
             host_vision,i?lanes_.front().get():nullptr,i));
 }
 Program::~Program()=default;
+// At each boundary the target has consumed [0,frontier), while the MTP
+// stream already knows the next token (anchor). Feed that token exactly
+// once as the first target input of the next observation.
+LiveDecision Program::advance_live(PreparedPrompt frame,const Frontend& frontend,
+        std::uint32_t limit,const std::function<bool()>& newer){
+    auto& p=*lanes_.at(0);
+    if(!live_ || !p.mtp || p.draft || p.options.speculative.draft_tokens!=4 ||
+       !frame.visual_preread || frame.vision_items.size()!=1 || !limit || limit>96 ||
+       frame.starts_in_reasoning || p.pending || p.prefill_pending)
+        throw std::invalid_argument("live stream expects one full image on TP4 MTP4");
+    constexpr TokenId end=248046;
+    LiveDecision result;
+    runtime::ResolvedExecutionOptions opts;
+    opts.requested_output_tokens=limit;
+    opts.allow_prefix_reuse=false;
+    if(!p.active){
+        auto plan=plan_request_base(frame,opts);
+        if(plan.description.effective_output_tokens!=limit)
+            throw std::runtime_error("live context full");
+        start_prefill_lane(0,std::move(frame),std::move(plan),{});
+    }else{
+        const auto old=static_cast<std::size_t>(p.frontier);
+        result.resident=old;
+        // Each staged frame is a standalone system/user pair. Keep only
+        // the newline and user turn after the first system terminator.
+        const auto first=std::ranges::find(frame.ids,end);
+        if(first==frame.ids.end())throw std::logic_error("missing system terminator");
+        const auto cut=static_cast<std::size_t>(first-frame.ids.begin()+1);
+        const auto n=frame.ids.size();
+        const auto base=old+1+(p.anchor!=end);
+        const auto length=base+n-cut;
+        if(length+limit>static_cast<std::size_t>(p.limit) || cut>=n ||
+           frame.positions.size()!=3*n || p.prompt.ids.size()!=old)
+            throw std::runtime_error("live context full or invalid frame");
+        const auto delta=p.prompt.rope_delta;
+        std::vector<int> positions(3*length);
+        for(int axis=0;axis<3;++axis){
+            auto* dst=positions.data()+axis*length;
+            const auto previous=p.prompt.positions.size()/3;
+            std::copy_n(p.prompt.positions.data()+axis*previous,previous,dst);
+            for(auto i=previous;i<base;++i)dst[i]=int(i)+delta;
+            for(auto i=cut;i<n;++i)dst[base+i-cut]=frame.positions[axis*n+i]-int(cut)+int(base)+delta;
+        }
+        for(auto& span:frame.vision_items.front().token_spans){
+            if(span.begin<cut)throw std::logic_error("unexpected live image position");
+            span.begin=base+(span.begin-cut);
+        }
+        frame.positions=std::move(positions);
+        frame.rope_delta+=delta;
+        auto ids=std::move(p.prompt.ids);
+        if(ids.size()!=old)throw std::logic_error("live token frontier mismatch");
+        ids.push_back(p.anchor);
+        if(p.anchor!=end)ids.push_back(end);
+        ids.insert(ids.end(),frame.ids.begin()+cut,frame.ids.end());
+        frame.ids=std::move(ids);
+        p.decoder.synchronize();
+        p.decoder.set_vision(frame,old);
+        p.plan=plan_request_base(frame,opts);
+        p.plan.description.reusable_prompt_tokens=old;
+        p.prompt=std::move(frame);
+        p.prefill_offset=old;
+        p.prefill();
+    }
+    while(!p.prefill_pending)p.prefill();
+    resolve_prefill_lane(0,false);
+    result.prompt=p.frontier;
+    std::vector<TokenId> output;
+    for(;;){
+        if(newer()){result.interrupted=true;return result;}
+        if(p.anchor==end)break;
+        if(output.size()+1>=limit)throw std::runtime_error("incomplete live decision");
+        output.push_back(p.anchor);
+        p.decode({.generated_tokens_remaining=limit-static_cast<std::uint32_t>(output.size())});
+        ++result.rounds;
+        auto stop=std::ranges::find(p.licensed,end);
+        int count=static_cast<int>(stop-p.licensed.begin())+(stop!=p.licensed.end());
+        p.validate_commit(count,stop!=p.licensed.end());
+        p.prompt.ids.push_back(p.anchor);
+        p.prompt.ids.insert(p.prompt.ids.end(),p.licensed.begin(),p.licensed.begin()+count-1);
+        output.insert(output.end(),p.licensed.begin(),p.licensed.begin()+count-1);
+        p.enqueue_commit(count,false,false);
+        p.finish_commit(count,false);
+    }
+    result.text=frontend.live_text(output);
+    return result;
+}
 double Program::prepare_media(PreparedPrompt& prompt,const PreparationControl& control)const{
-    if(!lanes_[0]->host_vision || !prompt.has_media())return 0;
+    if(!prompt.has_media())return 0;
+    if(live_){
+        const auto start=Clock::now();
+        // Earlier frames normally have KV already. Leave misses to set_vision.
+        live_->stage(prompt.vision_items.back(),control);
+        return std::chrono::duration<double>(Clock::now()-start).count();
+    }
+    if(!lanes_[0]->host_vision)return 0;
     const auto started=Clock::now();
     for(auto& item:prompt.vision_items){
         auto& cache=lanes_[0]->cpu_images;
@@ -411,7 +585,7 @@ double Program::prepare_media(PreparedPrompt& prompt,const PreparationControl& c
             item.host_embeddings=encode_host_vision(*lanes_[0]->host_vision,item.patches,item.grid,control);
             cache.save(item,item.host_embeddings);
         }
-        std::vector<std::uint16_t>().swap(item.patches);
+        item.patches={};item.storage.reset();
     }
     return std::chrono::duration<double>(Clock::now()-started).count();
 }
@@ -452,8 +626,14 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
     const bool greedy=plan.execution.sampling.temperature<=0 && !p.capture_logits;
     double vision_seconds=0.0;
     p.retained_prefix_end=p.retained_ids.size();
-    const bool cacheable=!p.options.ram_kv.gpu_tokens && plan.execution.allow_prefix_reuse && prompt.reusable_prefix;
-    if(cacheable)p.fork_prefix(prompt,plan.execution,reuse);
+    const bool cacheable=plan.execution.allow_prefix_reuse && prompt.reusable_prefix;
+    // A new live frame replaces the active frontier. Do not serialize
+    // unrelated active KV to host before starting its prefill.
+    if(prompt.visual_preread && !reuse && cacheable){
+        p.join_archive();
+        p.retained_ids.clear();p.retained_identity={};p.checkpoints.clear();
+        p.replay_edges=false;
+    }else if(cacheable)p.fork_prefix(prompt,plan.execution,reuse);
     else p.clear_prefix();
     const PrefixCheckpoint* restored=nullptr;
     if(reuse){
@@ -463,7 +643,9 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
         if(p.checkpoints.empty() || p.checkpoints.back().frontier!=reuse)
             throw std::logic_error("Qwen4 planned prefix checkpoint is unavailable");
         restored=&p.checkpoints.back();
-        p.decoder.restore_prefix_checkpoint(reuse,std::span(restored->image.get(),p.prefix_image_bytes),prompt.ids,greedy);
+        p.join_archive();
+        if(p.options.ram_kv.gpu_tokens)p.decoder.restore_ram_prefix(restored->ram,p.replay_edges);
+        p.decoder.restore_prefix_checkpoint(reuse,std::span(restored->image.get(),p.prefix_image_bytes),prompt.ids,greedy,prompt.has_media());
         if(p.replay_edges){
             int begin=0;
             for(const auto& node:p.checkpoints){
@@ -478,7 +660,7 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
         vision_seconds=std::chrono::duration<double>(Clock::now()-started).count();
     }else{
         p.checkpoints.clear();p.retained_ids.clear();p.retained_identity={};
-        p.decoder.reset(prompt.ids.size(),greedy);
+        p.decoder.reset(prompt.visual_preread && !plan.execution.allow_prefix_reuse ? 0 : prompt.ids.size(),greedy,prompt.has_media());
         if(prompt.has_media()){
             const auto started=Clock::now();
             p.decoder.set_vision(prompt);
@@ -492,7 +674,14 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
     p.last_proposer=-1;
     p.timings={.vision_seconds=vision_seconds};p.stats={.backend=p.options.speculative.backend,.enabled=p.mtp || bool(p.draft),.draft_window=p.options.speculative.draft_tokens,
         .accepted_per_position=std::vector<std::uint64_t>(p.options.speculative.draft_tokens,0)};
-    p.capture_prefix=cacheable;
+    // A one-token live observation appends to the same committed frame.
+    // Keep that exact anchor intact instead of archiving each disposable
+    // decision as a sibling. A partial or historical restore still captures.
+    const bool transient_frame=live_ && p.prompt.has_media() && reuse &&
+        reuse==p.retained_ids.size() && reuse<p.prompt.ids.size() &&
+        p.plan.execution.requested_output_tokens==1 &&
+        p.match_path(p.prompt,p.plan.execution,p.retained_ids,p.retained_identity,p.checkpoints)==reuse;
+    p.capture_prefix=cacheable && !transient_frame;
     if(p.capture_prefix){
         p.prefix_image_bytes=p.decoder.prefix_checkpoint_bytes();
         p.prefix_image_limit=prefix_state_budget/lanes_.size()/(p.prefix_image_bytes+(p.draft?DFlash::prefix_bytes:0));
@@ -521,7 +710,14 @@ runtime::BatchedGeneratedRound Program::decode_batch(std::span<const std::uint32
     }
     // A captured batch owns a fixed row-to-lane map. Partial membership,
     // forced tokens and tails use the ordinary per-lane verifier.
-    bool packed=lanes.size()==8;
+    bool native=lanes.size()==8 && requests_mtp_batch(lanes_[0]->options);
+    for(std::size_t i=0;native && i<8;++i){
+        const auto& state=*lanes_[i];
+        native=lanes[i]==i && state.active && !state.pending && !state.prefill_pending &&
+            !state.capture_logits && state.host_config.temperature<=0 && state.decoder.can_pack_mtp4() &&
+            budgets[i].forced_token<0 && budgets[i].generated_tokens_remaining>5 && state.limit-state.frontier>5;
+    }
+    bool packed=!native && lanes.size()==8;
     int df2_votes=0;
     bool sample_batch=false;
     for(std::size_t i=0;packed && i<lanes.size();++i){
@@ -538,7 +734,27 @@ runtime::BatchedGeneratedRound Program::decode_batch(std::span<const std::uint32
     // A minority of standalone MTP choices can cost all eight lanes their
     // packed verifier. Preserve every probe and charge the actual proposer.
     packed=packed && (sample_batch || df2_votes>=6);
-    if(packed){
+    if(native){
+        std::array<TextDecoder*,8> decoders;
+        std::array<int,8> anchors;
+        const auto started=Clock::now();
+        for(int i=0;i<8;++i){
+            auto& state=*lanes_[i];
+            decoders[i]=&state.decoder;
+            anchors[i]=state.anchor;
+            state.pending_drafts=4;
+            state.decode_begin=started;
+        }
+        const auto results=TextDecoder::verify_mtp4_batch(decoders,anchors);
+        const auto share=(Clock::now()-started)/8;
+        for(int i=0;i<8;++i){
+            auto& state=*lanes_[i];
+            state.accept(results[i].proposals,results[i].targets);
+            state.complete_decode();
+            state.proposal_elapsed=share;
+        }
+        packed=true;
+    }else if(packed){
         std::array<Tensor,8> candidates;
         std::array<TextDecoder*,8> decoders;
         std::array<DFlash*,8> drafts;
@@ -658,10 +874,20 @@ void Program::resolve_pending_batch(std::span<const std::uint32_t> lanes,std::sp
         // with scratch ordered on the same rank streams and replay joined there.
         const auto start=Clock::now();
         try{
-            const bool grouped=lanes_[0]->draft->supports_batch();
-            if(grouped){
+            if(!lanes_[0]->draft){
                 std::array<TextDecoder*,8> decoders;
-                std::array<TextDecoder::ExternalAlignment,8> alignments;
+                std::array<TextDecoder::VerifierAlignment,8> alignments;
+                std::array<int,8> counts;
+                for(int i=0;i<8;++i){
+                    auto& state=*lanes_[i];
+                    decoders[i]=&state.decoder;
+                    counts[i]=accepted[i];
+                    alignments[i]={std::span(state.licensed).first(counts[i]),!terminal[i],false};
+                }
+                TextDecoder::commit_verifier_batch(decoders,counts,{},alignments);
+            }else if(lanes_[0]->draft->supports_batch()){
+                std::array<TextDecoder*,8> decoders;
+                std::array<TextDecoder::VerifierAlignment,8> alignments;
                 std::array<DFlash*,8> drafts;
                 std::array<Tensor,8> features,positions;
                 std::array<int,8> counts;
@@ -678,7 +904,7 @@ void Program::resolve_pending_batch(std::span<const std::uint32_t> lanes,std::sp
                     if(drafts[i]->frontier()!=state.frontier)throw std::logic_error("DF2 append frontier mismatch");
                 }
                 const auto append=[&]{DFlash::append_batch(drafts,features,positions,counts);};
-                TextDecoder::commit_external_batch(decoders,counts,append,
+                TextDecoder::commit_verifier_batch(decoders,counts,append,
                     std::span(alignments).first(lanes_[0]->mtp?8:0));
             }else for(std::size_t i=0;i<lanes.size();++i)
                 lanes_[i]->enqueue_commit(accepted[i],terminal[i],true);

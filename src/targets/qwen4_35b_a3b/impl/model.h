@@ -171,6 +171,7 @@ struct ModelBindings {
     std::optional<VisionBindings> vision;
     std::optional<DFlashBindings> dflash;
     bool hcx_w16=false;
+    bool parallel_vision=false;
     bool vision_on_host=false;
     std::array<HcxLayerBindings,Config::layers> hcx_layers;
     HcBindings hcx_final;

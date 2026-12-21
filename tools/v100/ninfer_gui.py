@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyQt control panel for the NInfer HTTP server.
+"""PyQt control panel for the fly HTTP server.
 
 The GUI only owns the child ``ninfer-serve`` process.  It does not alter CUDA, driver,
 IOMMU, or desktop services.  All values are forwarded as explicit command-line options,
@@ -13,6 +13,7 @@ import codecs
 import json
 import os
 import queue
+import secrets
 import shlex
 import subprocess
 import sys
@@ -26,20 +27,20 @@ if __package__:
     from .gui_cache import CacheMonitor
     from .launcher_sampling import validate_sampling
     from .launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
-    from .launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_PROFILES, QWEN4_RECOMMENDED,
-                                   build_command, display_command, qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
+    from .launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_TP2_FC32, QWEN4_PROFILES, QWEN4_RECOMMENDED,
+                                   build_command, display_command, automatic_tp2_window, estimate_qwen4, qwen4_backend_settings, qwen4_configuration, qwen4_defaults, qwen4_profile_artifact,
                                    runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
-    from .launcher_model import ModelControl
+    from .launcher_model import ModelControl, LIVE_FIELDS, update_defaults
     from .launcher_resources import (DEFAULT_RAM_RATIO, GIB, LoadStage, MemoryOptions,
                                      estimate_memory, query_gpu_memory, ram_kv_cap)
 else:
     from gui_cache import CacheMonitor
     from launcher_sampling import validate_sampling
     from launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
-    from launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_PROFILES, QWEN4_RECOMMENDED,
-                                  build_command, display_command, qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
+    from launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_TP2_FC32, QWEN4_PROFILES, QWEN4_RECOMMENDED,
+                                  build_command, display_command, automatic_tp2_window, estimate_qwen4, qwen4_backend_settings, qwen4_configuration, qwen4_defaults, qwen4_profile_artifact,
                                   runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
-    from launcher_model import ModelControl
+    from launcher_model import ModelControl, LIVE_FIELDS, update_defaults
     from launcher_resources import (DEFAULT_RAM_RATIO, GIB, LoadStage, MemoryOptions,
                                     estimate_memory, query_gpu_memory, ram_kv_cap)
 
@@ -57,7 +58,7 @@ def _help() -> None:
 
 try:  # PyQt6 is preferred; PyQt5 is a supported fallback for customer images.
     from PyQt6.QtCore import QProcess, QSettings, QTimer, QUrl, Qt
-    from PyQt6.QtGui import QColor, QDesktopServices, QFontDatabase, QPalette
+    from PyQt6.QtGui import QColor, QDesktopServices, QFontDatabase, QIcon, QPalette
     from PyQt6.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -86,7 +87,7 @@ try:  # PyQt6 is preferred; PyQt5 is a supported fallback for customer images.
     QT6 = True
 except ImportError:  # selected by the customer's installed Qt binding.
     from PyQt5.QtCore import QProcess, QSettings, QTimer, QUrl, Qt
-    from PyQt5.QtGui import QColor, QDesktopServices, QFontDatabase, QPalette
+    from PyQt5.QtGui import QColor, QDesktopServices, QFontDatabase, QIcon, QPalette
     from PyQt5.QtWidgets import (
         QApplication,
         QCheckBox,
@@ -156,7 +157,8 @@ class NInferGui(QWidget):
         self.config_library = self._configuration_library()
         self.active_configuration_name = str(self.settings.value('active_configuration', ''))
 
-        self.setWindowTitle("NInfer")
+        self.setWindowTitle("fly")
+        self.setWindowIcon(QIcon(str(Path(__file__).with_name("web") / "firefly.svg")))
         self.resize(1180, 820)
         self.setMinimumSize(960, 680)
         self._apply_style()
@@ -342,25 +344,23 @@ class NInferGui(QWidget):
             "使用完整 GPU KV 和标准注意力／解码。重启服务后生效，可能改变输出。")
         self.ram_kv = QCheckBox("实验：RAM-KV 近似历史检索")
         self.qwen4_profile = QComboBox()
+        label = {'computer-use': 'computer use', 'tp2-mtp4-bf16': '实验 TP2 MTP4 · BF16 目标头 · 1M KVMem · 280K 驻留'}
         for profile in QWEN4_PROFILES:
-            self.qwen4_profile.addItem(QWEN4_RECOMMENDED.get(profile, profile), profile)
+            self.qwen4_profile.addItem(QWEN4_RECOMMENDED.get(profile, label.get(profile, profile)), profile)
         self.qwen4_profile.setToolTip("TP4 MTP4 使用 W16 / FC32 模型。DF2-7 和 MTP4 + DF2 自适应使用含草稿权重的 W16 模型，"
                                        "历史数值配置需要 BF16 目标头、FC32 和内嵌索引，自适应还需 DF2 companion。八路推荐 FP8 投影；-c8 每路 4096。")
         self.qwen4_short_dense_attention = QCheckBox("固定 DF2-7 短稠密注意力")
         self.qwen4_short_dense_attention.setToolTip("输入至多 2051 token 时，位置 2560 前可走稠密注意力。可能改变输出。")
         self.qwen4_df2_long_context = QCheckBox("实验：DF2 长上下文解码（单请求）")
         self.qwen4_df2_long_context.setToolTip("预填充结束后启用 W16，长注意力按查询独立选页。可能改变输出；固定 GPQA 19/20、DSH 60K 已通过，尚未验证完整 1M。")
-        self.qwen4_df2_row_prefill = QCheckBox("DF2 按行分配预填充")
-        self.qwen4_df2_row_prefill.setToolTip("W16 DF2 预设可用。仅对超过 256 token 的预填充块生效，可能改变输出。")
+        self.qwen4_df2_row_prefill = QCheckBox("实验：按行分配预填充")
+        self.qwen4_df2_row_prefill.setToolTip("W16 DF2 和 FC32 推荐预设可用。仅对超过 256 token 的预填充块生效，可能改变输出。")
         self.ram_window = self._spin(0, 0, 262144, 64)
         self.ram_window.setSpecialValueText("自动")
         self.ram_ratio = QLineEdit(DEFAULT_RAM_RATIO)
         self.ram_budget = QLineEdit("32000000000")
-        self.ram_kv.setToolTip("默认关闭；prefill 和 decode 都可能只关注检索到的历史，可能降低长上下文质量。\n"
-                               "本配置无确定速度/GPQA数据；RAM archive 预算不等于进程 RSS 限制。\n"
-                               "窗口按每路实际上下文增长，默认 1:1.7。显存按上限乘最大并发预留。\n"
-                               "多路需要 TP2 PP1。\n"
-                               "与视觉、DFlash、TP4、长注意力互斥。")
+        self.ram_kv.setToolTip("GPU 驻留预算决定参与检索的窗口上限。换出的 KV 存在主机内存，检索可能遗漏历史。")
+        self.ram_budget.setToolTip("主机归档覆盖全部逻辑上下文。字节上限不足时无法启动。历史分支另计。")
         self.volta_fast_decode.setToolTip(
             "对应 --volta-fast-decode；QUASAR / SM70 / TP1/TP2/TP4 / None/MTP，视觉 TP2/TP4，DFlash TP2/TP4。\n"
             "NVFP4 FP32 末尾缩放、MTP W8 重排与归约；可能改变 logits、草稿接受和输出。\n"
@@ -475,9 +475,9 @@ class NInferGui(QWidget):
         experimental.addRow(self.qwen4_df2_long_context)
         experimental.addRow(self.volta_long_attention)
         experimental.addRow(self.ram_kv)
-        experimental.addRow("每路 GPU 窗口上限", self.ram_window)
+        experimental.addRow("GPU 驻留预算（tokens）", self.ram_window)
         experimental.addRow("每个 GPU KV token 对应的上下文 token", self.ram_ratio)
-        experimental.addRow("RAM archive bytes", self.ram_budget)
+        experimental.addRow("主机 KV 归档上限（字节）", self.ram_budget)
         experimental.addRow("流水线 PP", self.pp)
         experimental.addRow("PP prefill chunks", self.pipeline_chunks)
         attention_note = QLabel("长注意力支持 TP2 视觉。快速数值路径支持 QUASAR TP2/TP4 视觉，可能改变输出。")
@@ -517,11 +517,14 @@ class NInferGui(QWidget):
             scroll.setWidget(page)
             self.controls.addTab(scroll, title)
 
-        title = QLabel("NInfer")
+        title = QLabel("fly")
         title.setObjectName('title')
         self.start_button = QPushButton("启动")
         self.start_button.setObjectName('primary')
         self.stop_button = QPushButton("停止")
+        self.apply_button = QPushButton("应用改动")
+        self.apply_button.setEnabled(False)
+        self.apply_button.clicked.connect(self.apply_defaults)
         self.restart_button = QPushButton("重启")
         self.offload_button = QPushButton("卸载到内存")
         self.load_button = QPushButton("加载回显存")
@@ -537,6 +540,9 @@ class NInferGui(QWidget):
         self.offload_button.clicked.connect(lambda: self._model_action('offload'))
         self.load_button.clicked.connect(lambda: self._model_action('load'))
         header = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(self.windowIcon().pixmap(32, 32))
+        header.addWidget(logo)
         header.addWidget(title)
         header.addSpacing(16)
         self.model_tabs = QTabBar()
@@ -550,7 +556,7 @@ class NInferGui(QWidget):
         header.addSpacing(12)
         header.addWidget(self.status)
         header.addStretch(1)
-        for button in (self.start_button, self.stop_button, self.restart_button,
+        for button in (self.start_button, self.stop_button, self.apply_button, self.restart_button,
                        self.offload_button, self.load_button):
             header.addWidget(button)
 
@@ -738,7 +744,7 @@ class NInferGui(QWidget):
             path, _ = QFileDialog.getOpenFileName(self, "选择 ninfer-serve", str(self.repo))
         else:
             path, _ = QFileDialog.getOpenFileName(
-                self, "选择模型 artifact", str(self.repo), "NInfer artifact (*.ninfer);;All files (*)"
+                self, "选择模型 artifact", str(self.repo), "fly (*.ninfer);;All files (*)"
             )
         if path:
             target.setText(path)
@@ -922,12 +928,13 @@ class NInferGui(QWidget):
         self.config_generate.setVisible(not qwen4)
         for widget, choices in ((self.spec, ["mtp", "none", "dflash"]),
                                 (self.kv_dtype, ["int8"] if qwen4 else ["int8", "bf16"]),
-                                (self.vision_device, ["gpu", "cpu"])):
+                                (self.vision_device, ["gpu", "cpu", "gpu-tp4"] if qwen4 else ["gpu", "cpu"])):
             previous = widget.blockSignals(True)
             widget.clear()
             widget.addItems(choices)
             widget.blockSignals(previous)
         for widget, minimum, maximum in ((self.max_context, 128, 1048576 if qwen4 else 262144),
+                                         (self.ram_window, 0, 1048576 if qwen4 else 262144),
                                          (self.prefill_chunk, 128, 8192 if qwen4 else 1048576)):
             previous = widget.blockSignals(True)
             widget.setRange(minimum, maximum)
@@ -1160,7 +1167,7 @@ class NInferGui(QWidget):
         return self._command()[1:]
 
     def _set_command(self, command: list[str]) -> None:
-        self.command.setText(display_command(command))
+        self.command.setText(display_command(command, settings=self.configuration()))
         self.command.setCursorPosition(0)
 
     def _sampling_fields(self):
@@ -1200,10 +1207,20 @@ class NInferGui(QWidget):
 
     def _refresh_memory_estimate(self) -> None:
         qwen4 = self.model_profile == '35b'
-        self.memory_card.setTitle("显存用量" if qwen4 else "显存预估")
+        self.memory_card.setTitle("显存预估")
         if qwen4:
-            estimates = []
-            note = "显示设备实际显存用量。启用 auto 时，引擎按启动时的空闲显存分配 KV。"
+            try:
+                binary = self._local_path(self.binary_override or qwen4_defaults(self.repo)['binary'])
+                settings = self.configuration()
+                resolved = self.load_stage.resolved_kv if self.process is not None else 0
+                estimates = estimate_qwen4(self.repo, settings, binary, resolved)
+                note = "按引擎布局预估，含 CUDA 和 Graph 余量。"
+                if automatic_tp2_window(settings):
+                    label = "RAM-KV 实际 GPU 窗口" if settings['ram_kv'] else "实际上下文 = GPU 窗口"
+                    note += f" {label} {resolved:,} tokens。" if resolved else f" 按小窗口预估，{label}将在启动时确定。"
+            except (OSError, ValueError, KeyError) as error:
+                estimates = []
+                note = f"预估不可用：{error}"
         else:
             try:
                 estimates = estimate_memory(self._local_path(self.artifact.text()), self._memory_options())
@@ -1211,7 +1228,7 @@ class NInferGui(QWidget):
                 if any(estimate.auto for estimate in estimates):
                     note = "auto 按上下文下限预估；实际 KV 容量由引擎根据空闲显存选择。"
                 if self.ram_kv.isChecked():
-                    note += f" RAM-KV 每路 GPU 窗口上限 {self._ram_kv_cap():,} tokens。"
+                    note += f" RAM-KV GPU 驻留预算（tokens） {self._ram_kv_cap():,} tokens。"
             except (OSError, ValueError, KeyError, TypeError) as error:
                 estimates = []
                 note = f"预估不可用：{error}"
@@ -1230,13 +1247,13 @@ class NInferGui(QWidget):
                 logical = rank
             gpu = self.gpu_memory.get(logical)
             estimate = estimates[rank] if rank < len(estimates) else None
-            amount = (f"≥ {estimate.low / GIB:.2f} GiB" if estimate and estimate.auto else
+            amount = (f"≥ {estimate.low / GIB:.2f} GiB" if estimate and estimate.auto and not qwen4 else
                       f"{estimate.low / GIB:.2f}–{estimate.high / GIB:.2f} GiB" if estimate else '—')
-            heading.setText(f"GPU {logical}" if qwen4 else f"GPU {logical} · {amount}")
+            heading.setText(f"GPU {logical}" if not estimate else f"GPU {logical} · {amount}")
             detail.setText(f"当前 {gpu.used / GIB:.2f} / {gpu.total / GIB:.2f} GiB · 空闲 {gpu.free / GIB:.2f}" if gpu else
                            "正在读取设备…" if self.gpu_query_running else "设备容量不可读")
             bar.setRange(0, 1000)
-            projected = gpu.used if gpu and (qwen4 or self.process is not None) else estimate.high if estimate else 0
+            projected = gpu.used if gpu and (not estimate or self.process is not None) else estimate.high if estimate else 0
             bar.setValue(min(1000, int(projected / gpu.total * 1000)) if gpu and gpu.total else 0)
             warning = ''
             if gpu and estimate and self.process is None:
@@ -1299,7 +1316,17 @@ class NInferGui(QWidget):
         for widget in (*self._option_widgets().values(), self.api_key, self.vision_api_key,
                        self.kv_capacity_toggle, *self.path_buttons):
             widget.setEnabled(not locked)
-        if not locked:
+        if locked:
+            settings = self.configuration()
+            df2 = self.model_profile == '35b' and settings['spec'] == 'dflash'
+            for name in LIVE_FIELDS:
+                if name == 'greedy' and (df2 or settings.get('qwen4_profile') in QWEN4_FROZEN_PROFILES + QWEN4_TP2_FC32):
+                    continue
+                if df2 and name in ('presence_penalty', 'frequency_penalty'):
+                    continue
+                getattr(self, name).setEnabled(True)
+        else:
+            self.apply_button.setEnabled(False)
             self._update_feature_controls()
             self.draft_tokens.setEnabled(self.spec.currentText() != 'none')
             self.adaptive_mtp.setEnabled(self.spec.currentText() == 'mtp')
@@ -1320,21 +1347,21 @@ class NInferGui(QWidget):
         self.draft_selection_interval.setEnabled(df2 and self.draft_selection.currentText() != 'fixed')
         frozen = qwen4 and self.qwen4_profile.currentData() in QWEN4_FROZEN_PROFILES
         dense = df2 and self.draft_selection.currentText() == 'fixed' and self.volta_fast_decode.isChecked()
-        rows = df2 and self.qwen4_profile.currentData() in QWEN4_DF2_PROFILES and self.prefill_chunk.value() > 256
-        long_df2 = dense and self.tp.currentText() == '4' and self.max_concurrency.value() == 1 and not self.vision.isChecked() and not self.ram_kv.isChecked() and self.qwen4_profile.currentData() in QWEN4_DF2_PROFILES
+        rows = (frozen or (df2 and self.qwen4_profile.currentData() in QWEN4_DF2_PROFILES)) and self.prefill_chunk.value() > 256
+        long_df2 = dense and self.tp.currentText() == '4' and self.max_concurrency.value() == 1 and not self.ram_kv.isChecked() and self.qwen4_profile.currentData() in QWEN4_DF2_PROFILES
         for control, enabled in ((self.qwen4_short_dense_attention, dense), (self.qwen4_df2_row_prefill, rows), (self.qwen4_df2_long_context, long_df2)):
-            if frozen and control is self.qwen4_short_dense_attention:
+            if (frozen or qwen4 and self.qwen4_profile.currentData() in QWEN4_TP2_FC32) and control is self.qwen4_short_dense_attention:
                 control.setChecked(True)
                 control.setEnabled(False)
             else:
                 if not enabled:
                     control.setChecked(False)
                 control.setEnabled(enabled)
-        disable_reuse = qwen4 and self.ram_kv.isChecked()
-        if disable_reuse:
-            self.prefix_reuse.setChecked(False)
-        self.prefix_reuse.setEnabled(not disable_reuse)
-        self.vision_device.setEnabled(self.vision.isChecked())
+        self.prefix_reuse.setEnabled(True)
+        cpu_only = qwen4 and (self.ram_kv.isChecked() or self.qwen4_profile.currentData() in QWEN4_TP2_FC32)
+        if cpu_only:
+            self.vision_device.setCurrentText('cpu')
+        self.vision_device.setEnabled(self.vision.isChecked() and not cpu_only)
         self.vision_max_tokens.setEnabled(self.vision.isChecked())
         self.kv_dtype.setEnabled(self.model_profile == '27b')
         multi = not qwen4 or (self.tp.currentText() == '4' and not self.vision.isChecked()
@@ -1374,7 +1401,9 @@ class NInferGui(QWidget):
     def _qwen4_profile_changed(self, profile: str) -> None:
         if self.process is not None:
             return
-        self._set_options(qwen4_configuration(self.qwen4_profile.currentData()))
+        name = self.qwen4_profile.currentData()
+        self._set_options(qwen4_configuration(name) | {
+            'artifact': qwen4_profile_artifact(self.repo, name, self.artifact.text())})
 
     def start_server(self) -> None:
         error = self._validate()
@@ -1408,10 +1437,12 @@ class NInferGui(QWidget):
         self.process.setWorkingDirectory(str(self.repo))
         mode = QProcess.ProcessChannelMode.MergedChannels if QT6 else QProcess.MergedChannels
         self.process.setProcessChannelMode(mode)
-        environment = runtime_environment(self.repo, Path(command[0]))
+        environment = runtime_environment(self.repo, Path(command[0]), self.configuration())
         process_environment = self.process.processEnvironment()
         for key, value in environment.items():
             process_environment.insert(key, value)
+        self.launcher_token = secrets.token_hex(32)
+        process_environment.insert("NINFER_LAUNCHER_TOKEN", self.launcher_token)
         self.process.setProcessEnvironment(process_environment)
         self.process.readyReadStandardOutput.connect(self._read_output)
         self.process.errorOccurred.connect(self._process_error)
@@ -1425,11 +1456,28 @@ class NInferGui(QWidget):
         self._set_runtime_lock(True)
         self._set_configuration_lock(True)
 
+    def apply_defaults(self) -> None:
+        if not self.server_listening or self.server_stopping or self.process is None:
+            return
+        try:
+            settings = self.configuration()
+            for name, _ in self._sampling_fields():
+                validate_sampling(name, settings[name])
+            update_defaults(self._health_url().removesuffix('/health'), self.api_key.text(),
+                            self.launcher_token, settings)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "应用失败", str(error))
+            return
+        self._set_command(self._command())
+        self._save_settings()
+        self._append_log("改动已应用，从下一次请求生效。")
+
     def stop_server(self) -> None:
         if self.process is None:
             return
         self._append_log("stopping server…")
         self.server_stopping = True
+        self.apply_button.setEnabled(False)
         self.offload_button.setEnabled(False)
         self.load_button.setEnabled(False)
         self.status.setText("停止中…")
@@ -1467,6 +1515,7 @@ class NInferGui(QWidget):
                 self.output_tail = (self.output_tail + data)[-4096:]
                 if 'listening on http' in self.output_tail:
                     self.server_listening = True
+                    self.apply_button.setEnabled(not self.server_stopping)
                 self._append_log(data.rstrip("\n"))
 
     def _process_finished(self, exit_code: int, _status) -> None:

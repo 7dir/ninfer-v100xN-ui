@@ -82,7 +82,7 @@ enum class CausalProposalProfile { None, Short, Long };
 using LongSelection=ops::LongHeadLocalSelection;
 struct ProposalGraphProfile {
     CausalProposalProfile causal=CausalProposalProfile::None;
-    bool fc_delta=false,target_committed=false;
+    bool fc_delta=false,target_committed=false,packed_alignment=false;
     LongSelection target_selection=LongSelection::Fresh;
     LongSelection draft_selection=LongSelection::Fresh;
     auto operator<=>(const ProposalGraphProfile&)const=default;
@@ -383,17 +383,17 @@ PagedKVPoolSpec kv_spec(int ranks,int capacity,bool mtp,const RamKvOptions& ram_
 DecoderMemory plan_decoder_memory(int ranks,int capacity,int chunk,bool mtp,bool short_dense,
     bool overlap_short_verifier,bool early_verify,bool hcx_w16,bool mtp_draft_dense_attention,
     bool mtp_target_dense_attention,bool long_mtp4,int vision_max_tokens,bool fast_decode,const RamKvOptions& ram_kv,
-    bool optimized_proposals,int vision_max_item_tokens,bool cpu_vision,bool dflash_resources,bool long_df2){
+    bool optimized_proposals,int vision_max_item_tokens,bool cpu_vision,bool dflash_resources,bool long_df2,bool parallel_vision,bool host_estimate,bool mtp_batch){
     if((ranks!=1 && ranks!=2 && ranks!=4) || capacity<1 || capacity>Config::native_context || chunk<6 || chunk>Config::maximum_prefill_chunk)
         throw std::invalid_argument("Qwen4 decoder layout requires TP1/2/4, native capacity and a 6..8192 prefill chunk");
-    const int verifier_width=dflash_resources?maximum_external_verifier_tokens:maximum_verifier_tokens;
+    const int verifier_width=(dflash_resources || mtp_batch)?maximum_external_verifier_tokens:maximum_verifier_tokens;
     if(dflash_resources && (ranks!=4 || chunk<verifier_width || ram_kv.gpu_tokens))
         throw std::invalid_argument("Qwen4 DFlash resources require TP4, chunk at least8 and complete GPU KV");
     if(long_df2 && (!dflash_resources || ranks!=4 || !hcx_w16 || !fast_decode || ram_kv.gpu_tokens))
         throw std::invalid_argument("long DF2 requires TP4 W16 Fast with complete GPU KV");
     WorkspaceLayoutBuilder builder;
-    if(long_mtp4 && (ranks!=4 || !mtp || !short_dense || !overlap_short_verifier || !early_verify || !hcx_w16))
-        throw std::invalid_argument("Qwen4 long MTP4 requires the TP4 W16 early verifier profile");
+    if(long_mtp4 && ((ranks!=4 && ranks!=2) || !mtp || !short_dense || (ranks==4 && !overlap_short_verifier) || !early_verify || !hcx_w16))
+        throw std::invalid_argument("Qwen4 long MTP4 requires the TP2 or TP4 W16 early verifier profile");
     (void)allocate(builder,ranks,capacity,chunk,mtp,short_dense,DType::BF16,early_verify,long_mtp4,
         ranks==2 && hcx_w16 && optimized_proposals,hcx_w16 && ranks==4,ram_kv.gpu_tokens!=0,verifier_width,dflash_resources);
     if(hcx_w16){
@@ -404,11 +404,12 @@ DecoderMemory plan_decoder_memory(int ranks,int capacity,int chunk,bool mtp,bool
         }
     }
     if(dflash_resources || overlap_short_verifier || (ranks==2 && mtp && hcx_w16 && optimized_proposals))
-        (void)allocate_gdn_replay(builder,32/ranks,dflash_resources?maximum_external_verifier_tokens:short_verifier_capacity);
-    const auto tower_workspace = vision_max_tokens && !cpu_vision ? vision_workspace_bytes(std::min(vision_max_tokens,vision_max_item_tokens)) : 0;
+        (void)allocate_gdn_replay(builder,32/ranks,(dflash_resources || mtp_batch)?maximum_external_verifier_tokens:short_verifier_capacity);
+    const auto tower_workspace = vision_max_tokens && !cpu_vision ? vision_workspace_bytes(std::min(vision_max_tokens,vision_max_item_tokens),parallel_vision,host_estimate) : 0;
     if (vision_max_tokens) (void)allocate_vision_buffers(builder, capacity, chunk, vision_max_tokens);
     DecoderMemory plan;plan.persistent=builder.peak_bytes();plan.prepared=40*moe_norm_bytes;
-    if(hcx_w16 && ranks==4 && dflash_resources && chunk>=64){
+    if(parallel_vision && vision_max_tokens)plan.live_workspace=live_vision_bytes(host_estimate);
+    if(hcx_w16 && ranks==4 && (dflash_resources || mtp_batch) && chunk>=64){
         WorkspaceLayoutBuilder packets;
         for(int i=0;i<7;++i)(void)ops::allocate_gated_residual_w16_scratch(packets);
         plan.prefill_packets=packets.peak_bytes();
@@ -419,7 +420,8 @@ DecoderMemory plan_decoder_memory(int ranks,int capacity,int chunk,bool mtp,bool
     // Round the maximum-group witness up so its pair-sort arrays also cover
     // the possible larger product at an intermediate frontier.
     const int sort_queries=(score_elements+maximum_groups-1)/maximum_groups;
-    plan.workspace=std::max({ops::linear_workspace_capacity_bytes(QType::BF16_CTRL,8192,2048,ops::LinearPolicy::A16Only,1,chunk),
+    plan.workspace=std::max({mtp_batch?ops::gated_residual_batch_workspace_bytes():std::size_t{},
+        ops::linear_workspace_capacity_bytes(QType::BF16_CTRL,8192,2048,ops::LinearPolicy::A16Only,1,chunk),
         ops::linear_workspace_capacity_bytes(QType::BF16_CTRL,248320/ranks,2048,ops::LinearPolicy::A16Only,1,verifier_width),
         ops::kVoltaW8HeadWorkspaceBytes,
         ops::kVoltaBf16QsaWorkspaceBytes,
@@ -427,25 +429,25 @@ DecoderMemory plan_decoder_memory(int ranks,int capacity,int chunk,bool mtp,bool
         ops::kVoltaW8NormProjectionWorkspaceBytes,
         ops::gated_residual_workspace_bytes(chunk),ops::sparse_moe_nvfp4_workspace_bytes(chunk,512/ranks,fast_decode),
         ops::gdn_input_proj_native_workspace_bytes(32/ranks,6),
-        ops::causal_group_topk_workspace_bytes(maximum_groups,sort_queries),
-        ops::gqa_attention_selected_workspace_bytes(16/ranks,index_query_capacity(chunk)),
+        ops::causal_group_topk_workspace_bytes(maximum_groups,sort_queries,host_estimate),
+        ops::gqa_attention_selected_workspace_bytes(16/ranks,std::max(mtp_batch?64:1,index_query_capacity(chunk))),
         ranks==4 && maximum_groups>ops::kGqaShortScoreMaximumGroups ?
             ops::gqa_attention_long_scores_workspace_bytes(score_elements,index_query_capacity(chunk)) : 0,
         ops::gated_delta_net_workspace_capacity_bytes(16/ranks,32/ranks,true,1,chunk)});
-    if(long_df2 && maximum_groups>ops::kGqaShortScoreMaximumGroups)
+    if((long_df2 || (ranks==2 && long_mtp4)) && maximum_groups>ops::kGqaShortScoreMaximumGroups)
         plan.workspace=std::max(plan.workspace,ops::gqa_attention_long_head_local_workspace_bytes(
             score_elements,maximum_external_verifier_tokens,ops::LongHeadLocalProfile::PerQuery16));
     if(dflash_resources && short_dense)
         plan.workspace=std::max(plan.workspace,ops::gqa_attention_short_dense_head_local_workspace_bytes(ops::ShortDensePartials::NumeratorFp32));
     if(mtp_draft_dense_attention || mtp_target_dense_attention){
-        if(ranks!=4 || !mtp || !short_dense)
-            throw std::invalid_argument("MTP head-local attention requires short dense TP4 native MTP");
+        if((ranks!=4 && ranks!=2) || !mtp || !short_dense)
+            throw std::invalid_argument("MTP head-local attention requires short dense TP2 or TP4 native MTP");
         plan.workspace=std::max(plan.workspace,ops::gqa_attention_short_dense_head_local_workspace_bytes(
             mtp_target_dense_attention?ops::ShortDensePartials::NumeratorFp32:ops::ShortDensePartials::NormalizedFp16));
     }
     if(hcx_w16 && early_verify && (mtp_draft_dense_attention || long_mtp4))
-        plan.workspace=std::max(plan.workspace,ops::kMtpHiddenFcResidualWorkspaceBytes);
-    if(long_mtp4 && maximum_groups>ops::kGqaShortScoreMaximumGroups)
+        plan.workspace=std::max(plan.workspace,(mtp_batch?8:1)*ops::kMtpHiddenFcResidualWorkspaceBytes);
+    if((ranks==4 || ranks==2) && long_mtp4 && maximum_groups>ops::kGqaShortScoreMaximumGroups)
         plan.workspace=std::max(plan.workspace,ops::gqa_attention_long_head_local_workspace_bytes(
             score_elements,maximum_verifier_tokens));
     if(overlap_short_verifier){
@@ -455,7 +457,8 @@ DecoderMemory plan_decoder_memory(int ranks,int capacity,int chunk,bool mtp,bool
     // Replay-only streams need the minimum arena, without PLE views.
     if((ranks==2 && mtp && hcx_w16 && optimized_proposals) || (dflash_resources && !overlap_short_verifier))
         plan.ple_workspace=256;
-    if(tower_workspace>plan.workspace)plan.vision_workspace=tower_workspace-plan.workspace;
+    if(parallel_vision)plan.workspace=std::max(plan.workspace,tower_workspace);
+    else if(tower_workspace>plan.workspace)plan.vision_workspace=tower_workspace-plan.workspace;
     LayoutBuilder layout;const auto spec=kv_spec(ranks,capacity,mtp,ram_kv);
     const auto kv_layout=plan_paged_kv_pool(layout,spec);plan.kv=layout.finish();
     if(spec.ram_enabled)plan.ram_archive=kv_layout.payload_bytes()/spec.page_group_count*spec.logical_page_capacity;
@@ -473,9 +476,9 @@ public:
     Impl(std::span<const ModelView> weights,ExecutionContext& execution,int capacity,int chunk,bool cuda_graph,
          bool fast_decode,bool optimized_proposals,bool short_dense_attention,bool overlap_short_verifier,
          bool early_verify,bool hcx_w16,bool mtp_draft_dense_attention,bool mtp_target_dense_attention,bool long_mtp4,
-         int vision_max_tokens,const RamKvOptions& ram_kv,int vision_max_item_tokens,bool cpu_vision,bool dflash_resources,const Impl* shared,bool long_df2)
+         int vision_max_tokens,const RamKvOptions& ram_kv,int vision_max_item_tokens,bool cpu_vision,bool dflash_resources,const Impl* shared,bool long_df2,bool mtp_batch)
         :execution_(execution),capacity_(capacity),chunk_(chunk),ranks_(execution.device_count),
-         verifier_width_(dflash_resources?maximum_external_verifier_tokens:maximum_verifier_tokens),dflash_resources_(dflash_resources),long_df2_(long_df2),
+         verifier_width_((dflash_resources || mtp_batch)?maximum_external_verifier_tokens:maximum_verifier_tokens),dflash_resources_(dflash_resources),long_df2_(long_df2),
          vision_max_tokens_(vision_max_tokens),vision_max_item_tokens_(std::min(vision_max_tokens,vision_max_item_tokens)),cpu_vision_(cpu_vision),ram_kv_(ram_kv),cuda_graph_(cuda_graph),
          fast_decode_(fast_decode),
          hcx_enabled_(hcx_w16),optimized_proposals_(optimized_proposals),short_dense_attention_(short_dense_attention),
@@ -503,15 +506,15 @@ public:
         mtp_=weights[0].mtp;
         if(hcx_enabled_){
             if(!fast_decode_ || (!mtp_ && !dflash_resources_) || !events_ || !events_->direct_peer_access())
-                throw std::invalid_argument("W16 hyper-connections require SM70 direct NVLink and native MTP or DFlash resources");
+                throw std::invalid_argument("W16 hyper-connections require SM70 direct P2P and native MTP or DFlash resources");
             if(ranks_==2)ops::require_gated_residual_w16_tp2(execution);
             else ops::require_gated_residual_w16_tp4(execution);
         }
         if(graph_launcher_ && (packet_graphs_ || tp2_packet_graphs_) && fast_decode_ && mtp_)
             alignment_ingress_storage_=std::make_unique<PinnedHostBuffer>(sizeof(Ingress));
         if(early_verify_){
-            if(!alignment_ingress_storage_ || !optimized_proposals_ || !short_dense_attention_ || !overlap_short_verifier)
-                throw std::invalid_argument("Qwen4 early MTP4 verification requires direct TP4 NVLink graph execution");
+            if(!alignment_ingress_storage_ || !optimized_proposals_ || !short_dense_attention_ || (!overlap_short_verifier && !tp2_aligned_draft_))
+                throw std::invalid_argument("Qwen4 early MTP4 verification requires direct P2P graph execution");
             set(0);
             width_storage_=std::make_unique<PinnedHostBuffer>(sizeof(unsigned),true);
             width_host_=std::construct_at(static_cast<unsigned*>(width_storage_->data()),0U);
@@ -523,7 +526,7 @@ public:
         memory_=plan_decoder_memory(ranks_,capacity_,chunk_,mtp_,short_dense_attention_,
             overlap_short_verifier && mtp_ && fast_decode_ && graph_launcher_,early_verify_,hcx_enabled_,
             mtp_draft_dense_attention_,mtp_target_dense_attention_,long_mtp4_,vision_max_tokens_,fast_decode_,ram_kv_,
-            optimized_proposals_,vision_max_item_tokens_,cpu_vision_,dflash_resources_,long_df2_);
+            optimized_proposals_,vision_max_item_tokens_,cpu_vision_,dflash_resources_,long_df2_,ranks_==4 && weights[1].vision.has_value(),false,mtp_batch);
         if (bool(vision_max_tokens_ && !cpu_vision_) != weights[0].vision.has_value())
             throw std::invalid_argument("Qwen4 Vision storage and runtime settings disagree");
         const auto& memory=memory_;
@@ -563,7 +566,7 @@ public:
             }
             if(dflash_resources_ || rank.auxiliary){
                 rank.gdn_replay=allocate_gdn_replay(*rank.storage,32/ranks_,
-                    dflash_resources_?maximum_external_verifier_tokens:short_verifier_capacity);
+                    (dflash_resources_ || mtp_batch)?maximum_external_verifier_tokens:short_verifier_capacity);
                 std::array<std::int64_t,gdn_layers> state_pointers;
                 for(int layer=0;layer<gdn_layers;++layer)
                     state_pointers[layer]=reinterpret_cast<std::int64_t>(rank.b.gdn[layer].recurrence.data);
@@ -674,14 +677,19 @@ public:
         ram_window_pages_=window;
         sync();
     }
-    void reset_request_profile(std::size_t prompt_tokens,bool greedy_without_logits){
+    // Fixed DF2 with a TP4 tower uses indexed prefill from the first frame.
+    // A growing screenshot history then never needs to change KV profiles.
+    bool indexed_media(bool media)const noexcept{
+        return media && long_df2_ && !mtp_ && ranks_==4 && rank_[1].weights.vision.has_value();
+    }
+    void reset_request_profile(std::size_t prompt_tokens,bool greedy_without_logits,bool media){
         bound_head_request_=greedy_without_logits && ranks_==4 && rank_[0].weights.head_bound_index.has_value();
-        hcx_request_=hcx_enabled_ && prompt_tokens>0 && prompt_tokens<=Config::hcx_maximum_prompt;
+        hcx_request_=hcx_enabled_ && !indexed_media(media) && prompt_tokens>0 && prompt_tokens<=Config::hcx_maximum_prompt;
         long_mtp4_request_=long_mtp4_ && greedy_without_logits &&
             prompt_tokens>Config::hcx_maximum_prompt && prompt_tokens<=static_cast<std::size_t>(capacity_);
         hcx_prefill_frontier_=(long_mtp4_request_ || long_df2_)?static_cast<int>(prompt_tokens):0;
         // All complete groups in an eligible prefill fit the sparse selector.
-        dense_request_=short_dense_attention_ && prompt_tokens>0 &&
+        dense_request_=short_dense_attention_ && !indexed_media(media) && prompt_tokens>0 &&
             prompt_tokens<=4*ops::kGqaSelectedCompleteGroups+3;
         early_verify_request_=early_verify_ && dense_request_ && greedy_without_logits;
         tp2_aligned_draft_request_=tp2_aligned_draft_ && hcx_request_ && greedy_without_logits;
@@ -695,12 +703,12 @@ public:
             std::atomic_ref<unsigned>(*width_host_).store(0,std::memory_order_relaxed);
         }
     }
-    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false){
+    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false,bool media=false){
         resident_prefix_image_=nullptr;resident_prefix_frontier_=0;
         sync();pending_=0;pending_gdn_record_=false;external_feature_tokens_=0;
         ram_rank_frontier_=-1;ram_window_pages_=0;
         vision_active_=false;
-        reset_request_profile(prompt_tokens,greedy_without_logits);
+        reset_request_profile(prompt_tokens,greedy_without_logits,media);
         for(int r=0;r<ranks_;++r){
             set(r);auto& state=rank_[r];auto& b=state.b;const auto stream=execution_.dev[r]->stream;
             CUDA_CHECK(cudaMemsetAsync(state.storage->base(),0,state.reset_bytes,stream));
@@ -758,6 +766,7 @@ public:
         if(optimized_proposals_ && !proposal_map_.empty())upload_proposal_vocabulary();
     }
     void set_vision(const PreparedPrompt& prompt,std::size_t cached_tokens=0) {
+        live_prefill_=prompt.visual_preread;
         if (!prompt.has_media()){vision_active_=false;return;}
         const auto length = prompt.ids.size();
         if (!vision_max_tokens_ || (!cached_tokens && vision_active_) || frontier_!=cached_tokens || pending_ || !length ||
@@ -782,13 +791,22 @@ public:
             const auto per_group = static_cast<std::int64_t>(h/VisionConfig::merge) * (w/VisionConfig::merge);
             if (per_group > (vision_max_tokens_-merged)/t)
                 throw std::invalid_argument("Qwen4 Vision prompt exceeds its embedding capacity");
+            const bool compact=!item.selected_rows.empty();
+            if(compact && (t!=1 || item.kind!=MediaKind::Image || ranks_!=4 || !rank_[1].weights.vision))
+                throw std::invalid_argument("invalid screen grid");
             const int before = merged;
             for (const auto& span : item.token_spans) {
                 if (span.begin < previous_end || span.begin > length || span.count > length-span.begin ||
-                    span.count != static_cast<std::size_t>(per_group)) {
+                    span.count != (compact?item.selected_rows.size():static_cast<std::size_t>(per_group))) {
                     throw std::invalid_argument("Qwen4 Vision token spans do not match its grid");
                 }
-                for (std::size_t i=0;i<span.count;++i) media_rows[span.begin+i]=merged++;
+                for(std::size_t i=0;i<span.count;++i){
+                    const int row=compact?item.selected_rows[i]:static_cast<int>(i);
+                    if(row<0 || row>=per_group || (compact && i && row<=item.selected_rows[i-1]))
+                        throw std::invalid_argument("invalid screen row");
+                    media_rows[span.begin+i]=merged+row;
+                }
+                merged+=per_group;
                 previous_end=span.begin+span.count;
             }
             if(merged-before>vision_max_item_tokens_)
@@ -798,7 +816,7 @@ public:
         set(0);
         auto& primary=rank_[0];
         const auto primary_stream=execution_.dev[0]->stream;
-        int first=0;
+        int first=0,retained_rows=0;
         for (std::size_t i=0;i<prompt.vision_items.size();++i) {
             const auto& item=prompt.vision_items[i];
             auto output=columns(primary.vision.embeddings,first,item_tokens[i]);
@@ -807,9 +825,10 @@ public:
             if(retained){
                 // Program verified content, grid, spans and all prefix positions.
                 // Restored KV covers these rows. Only the suffix reads embeddings.
-            }else if(cpu_vision_){
+                retained_rows+=item_tokens[i];
+            }else if(cpu_vision_ || !item.host_embeddings.empty()){
                 if(item.host_embeddings.size()*sizeof(std::uint16_t)!=output.bytes())
-                    throw std::invalid_argument("Qwen4 CPU Vision embeddings do not match the image grid");
+                    throw std::invalid_argument("Qwen4 staged Vision embeddings do not match the image grid");
                 CUDA_CHECK(cudaMemcpyAsync(output.data,item.host_embeddings.data(),output.bytes(),cudaMemcpyHostToDevice,primary_stream));
             }else if(auto rows=gpu_images_.lookup(item)){
                 if(rows->size()*sizeof(std::uint16_t)!=output.bytes())
@@ -817,7 +836,14 @@ public:
                 CUDA_CHECK(cudaMemcpyAsync(output.data,rows->data(),output.bytes(),cudaMemcpyHostToDevice,primary_stream));
                 execution_.dev[0]->synchronize();
             }else{
-                encode_vision(*primary.weights.vision,item.patches,item.grid,*primary.workspace,output,primary_stream);
+                if(ranks_==4 && rank_[1].weights.vision && item_tokens[i]>=96){
+                    VisionTeam team{execution_,*events_};
+                    for(int r=0;r<4;++r){
+                        team.weights[r]=&rank_[r].weights.vision.value();
+                        team.arenas[r]=rank_[r].workspace.get();
+                    }
+                    encode_vision_parallel(team,item.patches,item.grid,output);
+                }else encode_vision(*primary.weights.vision,item.patches,item.grid,*primary.workspace,output,primary_stream);
                 std::vector<std::uint16_t> encoded(output.bytes()/sizeof(std::uint16_t));
                 CUDA_CHECK(cudaMemcpyAsync(encoded.data(),output.data,output.bytes(),cudaMemcpyDeviceToHost,primary_stream));
                 execution_.dev[0]->synchronize();
@@ -835,13 +861,17 @@ public:
             upload(vision.prompt_axes,prompt_axes.data(),prompt_axes.size()*sizeof(int));
             upload(vision.media_rows,media_rows.data(),media_rows.size()*sizeof(int));
             upload(vision.prompt_extent,extent.data(),sizeof(extent));
-            if(r)CUDA_CHECK(cudaMemcpyPeerAsync(vision.embeddings.data,execution_.dev[r]->device,
-                embeddings.data,execution_.dev[0]->device,embeddings.bytes(),stream));
+            if(r && retained_rows<merged){
+                const auto suffix=columns(embeddings,retained_rows,merged-retained_rows);
+                CUDA_CHECK(cudaMemcpyPeerAsync(columns(vision.embeddings,retained_rows,merged-retained_rows).data,
+                    execution_.dev[r]->device,suffix.data,execution_.dev[0]->device,suffix.bytes(),stream));
+            }
         }
         sync();
         vision_active_=true;
     }
-    bool prefix_prefill_compatible(std::size_t a,std::size_t b)const noexcept{
+    bool prefix_prefill_compatible(std::size_t a,std::size_t b,bool media)const noexcept{
+        if(indexed_media(media))return true;
         return (!hcx_enabled_ || (a<=Config::hcx_maximum_prompt)==(b<=Config::hcx_maximum_prompt)) &&
             (!short_dense_attention_ ||
              (a<=4*ops::kGqaSelectedCompleteGroups+3)==(b<=4*ops::kGqaSelectedCompleteGroups+3));
@@ -864,6 +894,7 @@ public:
         visit(b.history);
         visit(b.ple_history);
         visit(b.index_histories);
+        if(ram_kv_.gpu_tokens)visit(b.ram_queries);
         visit(columns(matrix(b.target_hidden,8192,b.target_hidden.ne[1]),last_column,1));
         if(mtp_)visit(b.draft_hidden);
     }
@@ -922,27 +953,15 @@ public:
         resident_prefix_image_=image;
         resident_prefix_frontier_=frontier_;
     }
-    // A complete GPU lane reserves the entire pool at startup. Archive
-    // physical pages, including their original quantization scales, and
-    // the position-addressed selector and dense mirrors on the same path.
+    // Position-addressed selector and dense mirrors accompany the logical
+    // KV page image. Physical slots can differ on every historical restore.
     template<class Visit>
     void prefix_range(int begin,int end,Visit visit){
-        if(begin<0 || begin>=end || end>capacity_ || ram_kv_.gpu_tokens)
+        if(begin<0 || begin>=end || end>capacity_)
             throw std::logic_error("invalid prefix page range");
         for(int r=0;r<ranks_;++r){
             const auto& rank=rank_[r];
-            const auto ids=rank.allocation.page_ids();
             for(int i=0;i<10+int(mtp_);++i){
-                for(int p=0;p<4;++p){
-                    const auto& plane=rank.pool->plane(i*4+p);
-                    const int last=(end+63)/64;
-                    for(int first=begin/64;first<last;){
-                        int next=first+1;
-                        while(next<last && ids[next]==ids[first]+next-first)++next;
-                        visit(r,static_cast<std::byte*>(plane.data)+ids[first]*plane.nb[3],(next-first)*plane.nb[3]);
-                        first=next;
-                    }
-                }
                 const auto& index=rank.b.index[i];
                 if(end/4>begin/4)visit(r,static_cast<std::byte*>(index.keys.data)+(begin/4)*index.keys.nb[1],
                     (end/4-begin/4)*index.keys.nb[1]);
@@ -956,6 +975,16 @@ public:
     }
     template<bool Save>
     void transfer_range(int begin,int end,std::conditional_t<Save,std::span<std::byte>,std::span<const std::byte>> image){
+        const auto first=begin/64, pages=(end+63)/64-first;
+        for(int r=0;r<ranks_;++r){
+            auto& kv=rank_[r].allocation;
+            const auto bytes=kv.snapshot_bytes(pages);
+            if(bytes>image.size())throw std::logic_error("truncated prefix KV image");
+            set(r);
+            if constexpr(Save)kv.export_pages(first,pages,image.first(bytes),execution_.dev[r]->stream);
+            else kv.import_pages(first,pages,image.first(bytes),execution_.dev[r]->stream);
+            image=image.subspan(bytes);
+        }
         int current=-1;
         prefix_range(begin,end,[&](int r,std::byte* device,std::size_t bytes){
             if(bytes>image.size())throw std::logic_error("truncated prefix tree edge");
@@ -999,7 +1028,7 @@ public:
     void save_prefix_target_logits(std::span<std::byte> image){
         transfer_prefix_logits<true>(image,0);
     }
-    void save_prefix_checkpoint(std::span<std::byte> image){
+    void save_prefix_checkpoint(std::span<std::byte> image,const std::byte* identity){
         if(image.size()!=prefix_checkpoint_bytes() || !frontier_ || pending_ || last_main_width_<1 ||
            (mtp_ && mtp_frontier_!=frontier_))
             throw std::logic_error("Qwen4 prefix checkpoint requires a completed prompt block");
@@ -1018,17 +1047,17 @@ public:
             });
         }
         sync();
-        retain_prefix_gdn(image.data());
+        retain_prefix_gdn(identity?identity:image.data());
     }
     void restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,
-                                   std::span<const std::int32_t> prompt,bool greedy_without_logits){
+                                   std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media){
         if(frontier<1 || frontier>static_cast<int>(prompt.size()) || image.size()!=prefix_checkpoint_bytes())
             throw std::logic_error("invalid Qwen4 prefix checkpoint");
         sync();
         const bool resident=resident_prefix_image_==image.data() && resident_prefix_frontier_==frontier;
         pending_=0;pending_gdn_record_=false;frontier_=0;mtp_frontier_=0;
         draft_checkpoint_=-1;last_main_width_=1;active_gdn_slot_=0;next_gdn_base_=1;
-        reset_request_profile(prompt.size(),greedy_without_logits);
+        reset_request_profile(prompt.size(),greedy_without_logits,media);
         if(optimized_proposals_)set_proposal_vocabulary(prompt);
         std::size_t offset=prefix_logits_bytes()*(mtp_?2:1);
         for(int r=0;r<ranks_;++r){
@@ -1181,7 +1210,13 @@ public:
         return CausalProposalProfile::None;
     }
     bool can_retain_long_attention(int start)const{
-        return start>=long_retention_min_position && !observer_ &&
+        if(ranks_==2){
+            // Retained selections must never span an evicted RAM-KV page.
+            const auto envelope=(start+verifier_width_+4095)/4096*4096;
+            return long_mtp4_request_ && hcx_request_ && !observer_ && start>=long_retention_min_position &&
+                (!ram_kv_.gpu_tokens || (ram_kv_.context_per_gpu_token==1.0 && envelope<=int(ram_kv_.gpu_tokens)));
+        }
+        return ranks_==4 && start>=long_retention_min_position && !observer_ &&
             (bound_head_request_ ? long_mtp4_request_ && hcx_request_ :
                 causal_profile(start)==CausalProposalProfile::Long);
     }
@@ -1192,8 +1227,9 @@ public:
     }
     void set(int rank)const{CUDA_CHECK(cudaSetDevice(execution_.dev[rank]->device));}
     bool short_fp16_attention(int tokens) const {
-        const bool tp2_w8=ranks_==2 && rank_[0].weights.head.qtype==QType::W8G128_F16S;
-        return fast_decode_ && (ranks_==4 || tp2_w8) && tokens<=verifier_width_;
+        const bool tp2_short=ranks_==2 && (rank_[0].weights.head.qtype==QType::W8G128_F16S ||
+            (long_mtp4_ && hcx_enabled_));
+        return fast_decode_ && (ranks_==4 || tp2_short) && tokens<=verifier_width_;
     }
     bool fully_dense_short_qsa(int tokens,int start) const {
         return short_fp16_attention(tokens) && dense_request_ &&
@@ -1242,12 +1278,12 @@ public:
         const bool wide=!vision_active_ && !hcx_request_ && fast_decode_ && packet_graphs_ && start==0 &&
             ids.size()>=512 && (kind==0 || kind==2);
         const bool independent=packet_graphs_ || (tp2_packet_graphs_ && !vision_active_);
-        const bool parallel=cuda_graph_ && independent && !observer_ && (ids.size()<=static_cast<std::size_t>(verifier_width_) || wide);
+        const bool parallel=cuda_graph_ && independent && !observer_ && (ids.size()<=static_cast<std::size_t>(verifier_width_) || packed_batch || wide);
         if(!parallel && ingress_bytes)for(int r=0;r<ranks_;++r){
             set(r);CUDA_CHECK(cudaMemcpyAsync(rank_[r].b.ingress.data,input,
                 ingress_bytes,cudaMemcpyHostToDevice,execution_.dev[r]->stream));
         }
-        if(!cuda_graph_ || observer_ || (ids.size()>static_cast<std::size_t>(verifier_width_) && !wide)){body();return;}
+        if(!cuda_graph_ || observer_ || (ids.size()>static_cast<std::size_t>(verifier_width_) && !wide && !packed_batch)){body();return;}
         const int actual_groups=std::max(1,(start+int(ids.size()))/4);
         if(wide){
             auto& slot=wide_graphs_[kind==2?1:0];
@@ -1282,10 +1318,13 @@ public:
         const int envelope_end=std::min(capacity_,std::max(start+int(ids.size()),frontier_+lookahead));
         const int envelope_groups=std::max(1,(envelope_end+3)/4);
         constexpr int long_group_step=1024;
-        const int bucket=fast_decode_ && ranks_==4 && envelope_groups>ops::kGqaShortScoreMaximumGroups ?
+        const int bucket=fast_decode_ && (ranks_==4 || long_mtp4_) && envelope_groups>ops::kGqaShortScoreMaximumGroups ?
             (envelope_groups+long_group_step-1)/long_group_step*long_group_step :
             int(std::bit_ceil(static_cast<unsigned>(envelope_groups)));
-        const int groups=std::min((capacity_+3)/4,bucket);
+        // Short packed MTP rounds do not consume sparse scores. Keep their
+        // proposal and alignment graphs across short history bucket changes.
+        const bool packed_mtp=!dflash_resources_ && verifier_width_==8 && dense_request_;
+        const int groups=std::min((capacity_+3)/4,packed_mtp?std::max(bucket,512):bucket);
         // A growing history retires the older envelope's graphs. Main/draft
         // schedules and the seven commit frontiers each have at most six
         // widths, independent of context.
@@ -1300,7 +1339,9 @@ public:
         const int native_dense_rows=ranks_==2 && dense_request_ ?
             std::clamp(complete_prefix-start,0,verifier_width_) : 0;
         const auto key=std::tuple{kind,int(ids.size()),groups,dense_rows,native_dense_rows,replay_gdn,hcx_request_,vision_active_,proposal_profile};
-        auto& graph=packed_batch?packed_graphs_[dense_rows!=0]:graphs_[key];
+        const int slot=kind==packed_proposal_kind?proposal_slot:
+            kind==packed_alignment_kind?alignment_slot:int(dense_rows!=0);
+        auto& graph=packed_batch?packed_graphs_[slot]:graphs_[key];
         if(!graph){
             if(!graph_memory_baseline_ready_){
                 sync();graph_memory_baseline_=free_device_bytes();graph_memory_baseline_ready_=true;
@@ -1600,11 +1641,15 @@ public:
         int query_first,cudaStream_t stream,ProposalHistory proposal=ProposalHistory::None,
         bool defer_projection=false,bool consume_instruction_image=false,
         LongSelection selection=LongSelection::Fresh,bool prepare_only=false,int batch_groups=0,ops::ShortScoreLane* batch=nullptr,ops::VisibleScoreLane* score_lane=nullptr,bool projected=false,
-        ops::ShortDenseLane* dense_lane=nullptr,ops::ShortIndexedAttentionLane* prepare_lane=nullptr){
+        ops::ShortDenseLane* dense_lane=nullptr,ops::ShortIndexedAttentionLane* prepare_lane=nullptr,Buffers* draft=nullptr,int lane=0){
         auto& b=rank.b;auto& state=b.index[layer];const int qh=16/ranks_,kvh=ranks_==1?2:1;
-        auto x=matrix(b.mixed,2048,tokens),projection=matrix(b.projection,512*qh,tokens);
-        auto kflat=matrix(b.k,256*kvh,tokens),vflat=matrix(b.v,256*kvh,tokens);
-        auto iqk=matrix(b.index_projection,640,tokens);
+        auto& image=draft?*draft:b;
+        const auto field=[&](const Tensor& data,int rows){
+            return columns(matrix(data,rows,lane+tokens),lane,tokens);
+        };
+        auto x=field(image.mixed,2048),projection=field(image.projection,512*qh);
+        auto kflat=field(image.k,256*kvh),vflat=field(image.v,256*kvh);
+        auto iqk=field(image.index_projection,640),context=field(image.conv,256*qh);
         const bool short_fp16=short_fp16_attention(tokens);
         // A crossing block still produces index queries for its sparse
         // suffix. The graph key already encodes the leading dense extent.
@@ -1633,7 +1678,10 @@ public:
         auto qout=Tensor(b.readout.data,b.readout.dtype,{256,qh,tokens}),kout=Tensor(b.norm.data,b.norm.dtype,{256,kvh,tokens});
         auto positions=matrix(b.positions,tokens,1);
         auto iqout=Tensor(b.index_rope.data,b.index_rope.dtype,{128,4,tokens});
-        const auto dense_kv=dense_request_ && start<ops::kGqaShortDensePositionLimit ? state.dense_kv : Tensor{};
+        // In the TP2 long profile only the drafter uses the dense mirror.
+        // The target always verifies against the native eight-head selection.
+        const bool dense_layer=dense_request_ && (ranks_!=2 || !long_mtp4_ || layer==10);
+        const auto dense_kv=dense_layer && start<ops::kGqaShortDensePositionLimit ? state.dense_kv : Tensor{};
         auto raw=short_fp16?state.records.slice(1,0,tokens):matrix(b.index_k,128,tokens);
         auto v=vflat.view({256,kvh,tokens});
         if(short_fp16){
@@ -1711,29 +1759,33 @@ public:
         const int tile=std::min(index_query_capacity(chunk_),int(b.scores.numel()/groups));
         const bool short_score_width=tokens<=maximum_verifier_tokens ||
             (ranks_==4 && tokens<=verifier_width_);
-        const bool fuse_gate=short_fp16 && short_score_width && ((ranks_==4 && groups<=ops::kGqaShortScoreMaximumGroups) ||
-            (ranks_==2 && dense_request_) || (bound_head_request_ && long_mtp4_request_ && hcx_request_ && ranks_==4 && groups>ops::kGqaShortScoreMaximumGroups)) && !observer_;
+        // A short prompt can decode past the short-score graph envelope.
+        // Only skip the final sigmoid multiply if the selected kernel applies it.
+        const bool short_scores=groups<=ops::kGqaShortScoreMaximumGroups;
+        const bool fuse_gate=short_fp16 && short_score_width && !observer_ &&
+            ((short_scores && (ranks_==4 || (ranks_==2 && dense_request_))) ||
+             (!short_scores && bound_head_request_ && long_mtp4_request_ && hcx_request_));
         for(int first=query_first;first<tokens;){
             const int dense_end=ops::kGqaShortDensePositionLimit-start;
             constexpr int complete_prefix=4*ops::kGqaSelectedCompleteGroups+3;
             const bool native_dense_prefix=ranks_==2 && start+first<complete_prefix;
-            const bool dense=dense_request_ && short_fp16 && first<dense_end && !native_dense_prefix;
+            const bool dense=dense_layer && short_fp16 && first<dense_end && !native_dense_prefix;
             const int end=dense ? std::min(tokens,dense_end) :
                 (dense_request_ && native_dense_prefix ? std::min(tokens,complete_prefix-start) : tokens);
             const int count=std::min(tile,end-first);
             auto query=Tensor(static_cast<std::byte*>(iqout.data)+first*512*2,iqout.dtype,{128,4,count});
             auto scores=matrix(b.scores,groups,count),pos=Tensor(static_cast<int*>(positions.data)+first,DType::I32,{count});
             auto qpart=Tensor(static_cast<std::byte*>(qout.data)+first*256*qh*2,qout.dtype,{256,qh,count});
-            auto out=Tensor(static_cast<std::byte*>(b.conv.data)+first*256*qh*2,b.conv.dtype,{256,qh,count});
-            if(row_prefill_ && ranks_==4 && tokens>256 && count>=64 && !snapshots && !observer_ &&
-               !vision_active_ && !ram_kv_.gpu_tokens && start+first+count<=complete_prefix &&
+            auto out=Tensor(static_cast<std::byte*>(context.data)+first*256*qh*2,context.dtype,{256,qh,count});
+            if(((row_prefill_ && !vision_active_) || (live_prefill_ && vision_active_)) && ranks_==4 && tokens>256 && count>=64 && !snapshots && !observer_ &&
+               !ram_kv_.gpu_tokens && start+first+count<=complete_prefix &&
                qpart.dtype==DType::FP16 && rank.kv[layer].dtype==DType::I8 &&
                rank.kv[layer].block_table.ne[0]<=16384){
                 // All complete groups fit. The exact Page4 plan needs only
                 // the causal positions, not an expanded list of 2051 IDs.
                 ops::gqa_attention_prefill_quads(qpart,pos,{},(start+first+count)/4,.0625F,
                     rank.kv[layer],*rank.workspace,out,stream);
-            }else if(fast_decode_ && ranks_==2 && count<=6 && groups<=ops::kGqaShortScoreMaximumGroups){
+            }else if(fast_decode_ && ranks_==2 && count<=6 && short_scores){
                 if(groups>ops::kGqaSelectedCompleteGroups)ops::positive_multihead_scores(query,keys,scores,stream);
                 else scores={};
                 auto complete_short_visible_history=rank.kv[layer];
@@ -1757,8 +1809,7 @@ public:
                         ops::sigmoid_mul(gate,out,stream);
                     }
                 }
-            }else if(fast_decode_ && ranks_==4 && count<=verifier_width_ &&
-                     groups<=ops::kGqaShortScoreMaximumGroups){
+            }else if(fast_decode_ && ranks_==4 && count<=verifier_width_ && short_scores){
                 const auto gate=fuse_gate?columns(gateflat,first,count).view({256,qh,count}):Tensor{};
                 if(dense){
                     if(dense_lane)*dense_lane={qpart,pos,dense_kv,gate,out};
@@ -1777,6 +1828,23 @@ public:
                     if(batch)*batch={qpart,pos,scores,gate,out,rank.kv[layer]};
                     else ops::gqa_attention_short_scores(qpart,pos,scores,.0625F,rank.kv[layer],*rank.workspace,out,stream,gate);
                 }
+            }else if(ranks_==2 && long_mtp4_request_ && hcx_request_ && short_fp16 &&
+                     groups>ops::kGqaShortScoreMaximumGroups && count<=verifier_width_ && !observer_ &&
+                     (!ram_kv_.gpu_tokens || (ram_kv_.context_per_gpu_token==1.0 &&
+                         groups<=static_cast<int>(ram_kv_.gpu_tokens/4)))){
+                // The graph envelope covers only fully resident pages. Fall back to
+                // the resident-page selector as soon as any group may be evicted.
+                auto resident=rank.kv[layer];
+                resident.read_indices={};resident.read_table={};resident.read_capacity=0;
+                if(selection!=LongSelection::Reuse){
+                    if(selection==LongSelection::Refresh && count>1 && layer!=10)
+                        ops::positive_multihead_common_max_scores(query,keys,pos,scores,stream);
+                    else ops::positive_multihead_visible_scores(query,keys,pos,scores,stream);
+                }
+                const bool fresh=selection==LongSelection::Fresh;
+                ops::gqa_attention_long_head_local(qpart,pos,scores,.0625F,resident,*rank.workspace,
+                    out,stream,selection,fresh?Tensor{}:state.retained_quads,
+                    fresh?ops::LongHeadLocalProfile::PerQuery16:ops::LongHeadLocalProfile::MtpQueryUnion20);
             }else if(fast_decode_ && ranks_==4 && groups>ops::kGqaShortScoreMaximumGroups &&
                      qpart.dtype==DType::FP16 && rank.kv[layer].dtype==DType::I8 &&
                      rank.kv[layer].block_table.ne[0]<=16384){
@@ -1808,7 +1876,7 @@ public:
             first+=count;
         }
         const int query_tokens=tokens-query_first;
-        auto attended=columns(matrix(b.conv,256*qh,tokens),query_first,query_tokens);
+        auto attended=columns(matrix(context,256*qh,tokens),query_first,query_tokens);
         auto gates=columns(gateflat,query_first,query_tokens);
         if(observer_ && ranks_>=2){auto raw_attention=matrix(b.temporary,256*qh,query_tokens);copy(attended,raw_attention,stream);}
         if(!fuse_gate)ops::sigmoid_mul(gates,attended,stream);
@@ -2133,8 +2201,10 @@ public:
         }
         const auto mode=project_branch?ops::GatedResidualW16Branch::W8Projection:
                                       ops::GatedResidualW16Branch::RankLocal;
-        const int grouped_end=dflash_resources_ && !draft && !group && !prepare_instruction_image &&
-            row_start==0 ? tokens/64*64 : 0;
+        // Short native prefill often ends before one 64-row group. Process
+        // complete T8 tiles in pairs and leave the final tail to the scalar grid.
+        const int grouped_end=rank_[0].prefill_packets && !draft && !group && !prepare_instruction_image &&
+            row_start==0 ? tokens/16*16 : 0;
         ops::GatedResidualW16Lanes tiles;
         for(int first=row_start;first<tokens;first+=ops::kGatedResidualW16MaxRows){
             const int count=std::min(tokens-first,ops::kGatedResidualW16MaxRows);
@@ -2144,10 +2214,11 @@ public:
                 const auto& rank=rank_[r];
                 const auto& b=rank.b;
                 auto& batch=batches[r];
+                const auto& model=packed?packed->rank_[r].weights:rank.weights;
                 if(final){
-                    batch.weights=draft?&rank.weights.hcx_draft_final:&rank.weights.hcx_final;
+                    batch.weights=draft?&model.hcx_draft_final:&model.hcx_final;
                 }else{
-                    const auto& weights=draft?rank.weights.hcx_draft:rank.weights.hcx_layers[layer];
+                    const auto& weights=draft?model.hcx_draft:model.hcx_layers[layer];
                     batch.weights=project_branch?&weights.moe:&weights.attention;
                 }
                 if(project_branch){
@@ -2173,8 +2244,9 @@ public:
             if(first<grouped_end){
                 const int tile=(first/8)%8;
                 tiles[tile]=batches;
-                if(tile==7)ops::gated_residual_mix_w16_lanes(tiles,mode,input_is_multiplier,Config::eps,execution_);
-            }else if(group)(*group)[offset/8]=batches;
+                if(tile==7 || first+8==grouped_end)
+                    ops::gated_residual_mix_w16_lanes(std::span(tiles).first(tile+1),mode,input_is_multiplier,Config::eps,execution_);
+            }else if(group)(*group)[offset/tokens]=batches;
             else ops::gated_residual_mix_w16_tp4(batches,mode,input_is_multiplier,Config::eps,execution_);
         }
     }
@@ -2192,17 +2264,26 @@ public:
     }
 
     void packed_body(const std::array<Impl*,8>& lanes){
-        constexpr int width=8,total=64;
+        const int width=!dflash_resources_ && bound_head_request_ && !mtp_target_dense_attention_?5:8;
+        const int total=8*width;
+        const int live=dflash_resources_?8:5, expert_rows=live*8;
         for(int i=0;i<8;++i)for(int r=0;r<4;++r){
             auto* lane=lanes[i];
             set(r);auto& rank=lane->rank_[r];auto& b=rank.b;
             auto stream=execution_.dev[r]->stream;
             auto ids=matrix(b.ids,width,1);
-            Tensor packed(static_cast<int*>(rank_[r].b.embedding.data)+i*width,DType::I32,{width,1});
-            CUDA_CHECK(cudaMemcpyAsync(b.ingress.data,static_cast<int*>(rank_[r].b.embedding.data)+64+3*i,
-                3*sizeof(int),cudaMemcpyDeviceToDevice,stream));
-            copy(packed,ids,stream);
-            if(r==0){auto out=matrix(b.candidates,width,1);copy(packed,out,stream);}
+            if(!dflash_resources_){
+                // The optional T8 head kernels consume the causal T5 prefix. Initialize the
+                // other rows locally. They cannot enter output or committed state.
+                CUDA_CHECK(cudaMemcpyAsync(ids.data,b.candidates.data,5*sizeof(int),cudaMemcpyDeviceToDevice,stream));
+                if(width==8)CUDA_CHECK(cudaMemsetAsync(static_cast<int*>(ids.data)+5,0,3*sizeof(int),stream));
+            }else{
+                Tensor packed(static_cast<int*>(rank_[r].b.embedding.data)+i*width,DType::I32,{width,1});
+                CUDA_CHECK(cudaMemcpyAsync(b.ingress.data,static_cast<int*>(rank_[r].b.embedding.data)+64+3*i,
+                    3*sizeof(int),cudaMemcpyDeviceToDevice,stream));
+                copy(packed,ids,stream);
+                if(r==0){auto out=matrix(b.candidates,width,1);copy(packed,out,stream);}
+            }
             ops::fill_i32_positions(b.accepted,width,stream);
             auto positions=matrix(b.positions,width,1);
             lane->stage_positions(rank,positions,stream);
@@ -2217,8 +2298,9 @@ public:
             std::array<std::array<ops::ShortScoreLane,8>,4> attention_rows;
             std::array<std::array<ops::VisibleScoreLane,8>,4> score_rows;
             std::array<std::array<ops::ShortDenseLane,8>,4> dense_rows;
-            const bool batch_dense=qsa && fully_dense_short_qsa(width,frontier_) && chunk_>=128;
-            const bool batch_attention=qsa && !batch_dense && chunk_>=128;
+            const bool dense_block=qsa && fully_dense_short_qsa(width,frontier_);
+            const bool batch_dense=dense_block && chunk_>=128;
+            const bool batch_attention=qsa && !dense_block && chunk_>=128;
             std::array<ops::GdnRecordBatch,4> records;
             const bool batch_gdn=hcx_prepares_gdn_input(layer,width);
             const bool batch_qsa=packed_qsa_image(layer);
@@ -2243,11 +2325,11 @@ public:
                 for(int j=0;j<8;++j){
                     auto& rank=lanes[j]->rank_[r];
                     auto& b=rank.b;
-                    inputs[j]={matrix(b.mixed,2048,width),b.gdn[gi].convolution,b.gdn_initial,b.gdn_base,
-                        matrix(rank.instruction_image,2048,width),
-                        {matrix(b.projection,2048,width),matrix(b.conv,2048,width),matrix(b.q,512,width),
-                         matrix(b.k,512,width),matrix(b.v,1024,width),matrix(b.z,1024,width),
-                         matrix(b.g,8,width),matrix(b.beta,8,width)}};
+                    inputs[j]={matrix(b.mixed,2048,live),b.gdn[gi].convolution,b.gdn_initial,b.gdn_base,
+                        matrix(rank.instruction_image,2048,live),
+                        {matrix(b.projection,2048,live),matrix(b.conv,2048,live),matrix(b.q,512,live),
+                         matrix(b.k,512,live),matrix(b.v,1024,live),matrix(b.z,1024,live),
+                         matrix(b.g,8,live),matrix(b.beta,8,live)}};
                 }
                 ops::volta_w8_gdn_batch(inputs,{w.qkv,w.z,w.a,w.b,w.conv,w.alog,w.dt},execution_.dev[r]->stream);
             }
@@ -2276,9 +2358,28 @@ public:
                     lanes[i]->ple(lanes[i]->rank_[r],width,stream,false,&prefix);
                 }
             }
+            if(layer<=1 && width==5){
+                std::array<ops::GatedResidualLane,8> batch;
+                std::array<ops::GatedResidualWeights,4> weights;
+                std::array<WorkspaceArena*,4> workspace;
+                for(int r=0;r<4;++r){
+                    weights[r]=rank_[r].weights.layers[layer].attn_hc;
+                    workspace[r]=rank_[r].workspace.get();
+                    for(int i=0;i<8;++i){
+                        auto& b=lanes[i]->rank_[r].b;
+                        auto& l=batch[i];
+                        l.input[r]=matrix(b.residual,8192,width).view({2048,4,width});
+                        l.mixed[r]=matrix(b.mixed,2048,width);
+                        l.gates[r]=matrix(b.injection,4,width);
+                        l.packets[r]=b.hc_packets;
+                        l.epochs[r]=b.hc_epoch;
+                    }
+                }
+                ops::gated_residual_mix_batch_tp4(batch,weights,Config::eps,workspace,execution_,*events_);
+            }
             for(int i=0;i<8;++i){
                 auto& d=*lanes[i];
-                if(layer<=1)d.mix_hc(width,HcStage::Attention,layer);
+                if(layer<=1 && width!=5)d.mix_hc(width,HcStage::Attention,layer);
                 d.capture_external_features(layer,width);
                 for(int r=0;r<4;++r){
                     set(r);auto& rank=d.rank_[r];auto stream=execution_.dev[r]->stream;
@@ -2288,9 +2389,9 @@ public:
                         batch_attention?&attention_rows[r][i]:nullptr,batch_attention?&score_rows[r][i]:nullptr,batch_qsa,
                         batch_dense?&dense_rows[r][i]:nullptr,
                         (batch_attention || batch_dense)?&prepare_rows[r][i]:nullptr);
-                    else d.gdn(rank,gi,w.gdn,width,stream,true,true,batch_gdn,batch_gdn?&records[r][i]:nullptr);
+                    else d.gdn(rank,gi,w.gdn,live,stream,true,true,batch_gdn,batch_gdn?&records[r][i]:nullptr);
                 }
-                d.hcx_mix(width,HcStage::Moe,layer,layer<=1,0,false,false,this,i*width,&group);
+                d.hcx_mix(live,HcStage::Moe,layer,layer<=1,0,false,false,this,i*live,&group);
             }
             if(batch_gdn)for(int r=0;r<4;++r){
                 set(r);
@@ -2308,7 +2409,10 @@ public:
             }
             if(batch_dense)for(int r=0;r<4;++r){
                 set(r);
-                ops::gqa_attention_dense_batch(dense_rows[r],*rank_[r].workspace,execution_.dev[r]->stream);
+                if(dflash_resources_ || mtp_target_dense_attention_)
+                    ops::gqa_attention_dense_batch(dense_rows[r],*rank_[r].workspace,execution_.dev[r]->stream);
+                else
+                    ops::gqa_attention_short_dense_batch(dense_rows[r],*rank_[r].workspace,execution_.dev[r]->stream);
             }
             if(batch_attention)for(int r=0;r<4;++r){
                 set(r);
@@ -2318,23 +2422,57 @@ public:
             ops::gated_residual_mix_w16_lanes(group,ops::GatedResidualW16Branch::W8Projection,layer<=1,Config::eps,execution_);
             for(int r=0;r<4;++r){
                 set(r);auto& rank=rank_[r];auto& b=rank.b;
-                auto mixed=matrix(b.mixed,2048,total),branch=matrix(b.branch,2048,total);
+                auto mixed=matrix(b.mixed,2048,expert_rows),branch=matrix(b.branch,2048,expert_rows);
                 ops::sparse_moe(mixed,rank.weights.layers[layer].moe,branch,*rank.workspace,
                     execution_.dev[r]->stream,true,b.moe_control_counter);
             }
-            if(layer==0)reduce(total);
+            if(layer==0)reduce(expert_rows);
             for(int i=0;i<8;++i){
                 auto& d=*lanes[i];
                 if(layer==0)for(int r=0;r<4;++r){
                     set(r);auto& b=d.rank_[r].b;
-                    auto branch=columns(matrix(rank_[r].b.branch,2048,total),i*width,width);
-                    auto injection=matrix(b.injection,4,width),residual=matrix(b.residual,8192,width);
+                    auto branch=columns(matrix(rank_[r].b.branch,2048,expert_rows),i*live,live);
+                    auto injection=matrix(b.injection,4,live),residual=matrix(b.residual,8192,live);
                     ops::gated_residual_add_w16(branch,injection,residual,execution_.dev[r]->stream);
-                }else d.hcx_mix(width,layer==39?HcStage::Final:HcStage::Attention,layer+1,
-                    false,0,false,layer!=39 && (d.hcx_prepares_gdn_input(layer+1,width) || d.packed_qsa_image(layer+1)),this,i*width,&group);
+                }else d.hcx_mix(live,layer==39?HcStage::Final:HcStage::Attention,layer+1,
+                    false,0,false,layer!=39 && (d.hcx_prepares_gdn_input(layer+1,width) || d.packed_qsa_image(layer+1)),this,i*live,&group);
             }
             if(layer)ops::gated_residual_mix_w16_lanes(group,ops::GatedResidualW16Branch::RankLocal,false,Config::eps,execution_);
             if(qsa)++ai;else ++gi;
+        }
+        if(!dflash_resources_ && bound_head_request_){
+            // Keep the verified hidden prefixes lane-local. Reuse the leader's
+            // 40-column MoE buffer to fill five complete vocabulary tiles.
+            for(int r=0;r<4;++r){
+                set(r);
+                auto stream=execution_.dev[r]->stream;
+                auto input=matrix(rank_[r].b.mixed,2048,40);
+                for(int i=0;i<8;++i){
+                    auto& b=lanes[i]->rank_[r].b;
+                    auto target=matrix(b.target_hidden,8192,5);
+                    copy(matrix(b.residual,8192,5),target,stream);
+                    if(i){
+                        auto dst=columns(input,i*5,5);
+                        copy(matrix(b.mixed,2048,5),dst,stream);
+                    }
+                }
+            }
+            for(int tile=0;tile<5;++tile){
+                bounded_vocabulary(8,tile*8);
+                greedy_device(8);
+                set(0);
+                for(int at=tile*8;at<(tile+1)*8;){
+                    const int n=std::min((tile+1)*8-at,5-at%5);
+                    CUDA_CHECK(cudaMemcpyAsync(lanes[at/5]->ingress_->targets+at%5,
+                        static_cast<int*>(rank_[0].b.winners.data)+at%8,n*sizeof(int),
+                        cudaMemcpyDeviceToHost,execution_.dev[0]->stream));
+                    at+=n;
+                }
+            }
+            for(auto* lane:lanes)
+                CUDA_CHECK(cudaMemcpyAsync(lane->ingress_->proposals,static_cast<int*>(lane->rank_[0].b.candidates.data)+1,
+                    4*sizeof(int),cudaMemcpyDeviceToHost,execution_.dev[0]->stream));
+            return;
         }
         for(int r=0;r<4;++r){
             set(r);
@@ -2350,11 +2488,26 @@ public:
             auto& rank=rank_[r];
             if(rank.weights.head.qtype==QType::W8G128_F16S)
                 ops::volta_w8_head_batch(inputs,rank.weights.head,outputs,*rank.workspace,stream);
-            else for(int i=0;i<8;++i)vocabulary(rank,inputs[i],nullptr,outputs[i],stream);
+            else if(!dflash_resources_ && chunk_>=320){
+                // All eight vocabulary shards have the same row map. Reuse
+                // retired PLE scratch for one projection of the live rows.
+                constexpr int live=5, rows=Config::vocabulary/4;
+                auto input=matrix(rank.b.embedding,2048,live*8);
+                Tensor logits(rank.b.ple_normal.data,DType::BF16,{rows,live*8});
+                for(int i=0;i<8;++i){
+                    auto dst=columns(input,i*live,live);
+                    copy(columns(inputs[i],0,live),dst,stream);
+                }
+                vocabulary(rank,input,nullptr,logits,stream);
+                for(int i=0;i<8;++i){
+                    auto dst=columns(outputs[i],0,live);
+                    copy(columns(logits,i*live,live),dst,stream);
+                }
+            }else for(int i=0;i<8;++i)vocabulary(rank,inputs[i],nullptr,outputs[i],stream);
         }
-        for(auto* lane:lanes)lane->publish_verification(7,width);
+        for(auto* lane:lanes)lane->publish_verification(dflash_resources_?7:4,dflash_resources_?width:5);
     }
-    void bounded_vocabulary(int tokens){
+    void bounded_vocabulary(int tokens,int first=0){
 #ifdef NINFER_VOLTA_BUILD
         constexpr int rows=Config::vocabulary/4;
         std::array<Tensor,4> upper,queue,values,indices,threshold,packets,epochs;
@@ -2371,13 +2524,13 @@ public:
             indices[r]=Tensor(b.winner_indices.data,DType::I32,{1,tokens});
             threshold[r]=Tensor(b.winners.data,DType::I32,{tokens});
             packets[r]=b.argmax_packets;epochs[r]=b.argmax_epoch;
-            auto input=matrix(b.mixed,2048,tokens);const auto& index=*rank.weights.head_bound_index;
+            auto input=columns(matrix(b.mixed,2048,first+tokens),first,tokens);const auto& index=*rank.weights.head_bound_index;
             ops::bf16_head_bound_publish(input,rank.weights.head,index.codes,index.factors,index.row_norms,
                 image,metadata,upper[r],tiles,values[r],indices[r],queue[r],execution_.dev[r]->stream);
         }
         ops::argmax_packet_tp4(values,indices,threshold,packets,epochs,0,execution_,*events_);
         for(int r=0;r<4;++r){
-            set(r);auto& rank=rank_[r];auto input=matrix(rank.b.mixed,2048,tokens);
+            set(r);auto& rank=rank_[r];auto input=columns(matrix(rank.b.mixed,2048,first+tokens),first,tokens);
             auto output=matrix(rank.b.logits,rows,tokens);
             ops::bf16_head_bound_complete(input,rank.weights.head,upper[r],threshold[r],queue[r],output,
                 execution_.dev[r]->stream);
@@ -2392,7 +2545,8 @@ public:
         // prefill rank owns consecutive residual rows, while HC publishes the
         // mixed rows needed by every TP projection. The complete main hidden
         // image is gathered once before it becomes MTP/committed state.
-        const bool hcx=hcx_request_ && !(row_prefill_ && !snapshots && tokens>256);
+        const bool native_target_hc=ranks_==2 && long_mtp4_ && !snapshots && tokens>verifier_width_;
+        const bool hcx=hcx_request_ && !native_target_hc && !((row_prefill_ || (live_prefill_ && vision_active_)) && !snapshots && tokens>256);
         const bool prepare_moe_control=hcx && ranks_==4 && snapshots && !observer_ &&
             (tokens==4 || tokens==5);
         const bool prepare_dense_qsa=ranks_==4 && snapshots && hcx && !observer_ && (tokens==4 || tokens==5 || tokens==7 || tokens==8) &&
@@ -2441,7 +2595,7 @@ public:
             if(layer<=1)mix_hc(tokens,HcStage::Attention,layer);
             capture_external_features(layer,tokens);
             const int prefill_groups=graph_body_?graph_groups_:std::max(1,(start+tokens)/4);
-            const bool split_index=qsa && owned && row_prefill_ && dflash_resources_ && ranks_==4 &&
+            const bool split_index=qsa && owned && row_prefill_ && ranks_==4 &&
                 !snapshots && !vision_active_ && !ram_kv_.gpu_tokens &&
                 prefill_groups>ops::kGqaShortScoreMaximumGroups &&
                 rank_[0].kv[ai].dtype==DType::I8 && rank_[0].kv[ai].block_table.ne[0]<=16384;
@@ -2616,6 +2770,21 @@ public:
                   LongSelection selection=LongSelection::Fresh,bool history_only=false){
         const auto proposal=autoregressive && short_fp16_attention(1)
             ? (first?ProposalHistory::First:ProposalHistory::Ongoing) : ProposalHistory::None;
+        mtp_input(tokens,autoregressive,candidate,proposal,commit_alignment,fc_step,history_only);
+        const bool hcx_draft=hcx_request_;
+        if(hcx_draft)hcx_draft_mix(tokens,HcStage::Attention);
+        else draft_hc(tokens,HcStage::Attention,false,false);
+        mtp_attention(tokens,start,proposal,selection,history_only);
+        if(history_only)return;
+        if(hcx_draft)hcx_draft_mix(tokens,HcStage::Moe);
+        else {reduce(1);draft_hc(tokens,HcStage::Moe,true,true);}
+        mtp_experts();
+        if(hcx_draft)hcx_draft_mix(tokens,HcStage::Final);
+        else {reduce(1);draft_hc(tokens,HcStage::Final,true,true);}
+        mtp_output(tokens,autoregressive,indexed_alignment);
+    }
+    void mtp_input(int tokens,bool autoregressive,int candidate,ProposalHistory proposal,
+                   bool commit_alignment,int fc_step,bool history_only){
         for(int r=0;r<ranks_;++r){
             set(r);auto& rank=rank_[r];auto& b=rank.b;const auto& w=rank.weights.draft;const auto stream=execution_.dev[r]->stream;
             const auto input = candidate >= 0
@@ -2664,26 +2833,70 @@ public:
                     w.fc_delta_gains[fc_step],fc_output,*rank.workspace,stream);
             }else ops::gated_residual_add(projected,ones,residual,stream);
         }
-        const bool hcx_draft=hcx_request_;
-        if(hcx_draft)hcx_draft_mix(tokens,HcStage::Attention);
-        else draft_hc(tokens,HcStage::Attention,false,false);
+    }
+    void packed_mtp_input(const std::array<Impl*,8>& lanes,int step){
+        for(int r=0;r<4;++r){
+            set(r);
+            auto& rank=rank_[r];auto& b=rank.b;const auto& w=rank.weights.draft;
+            auto stream=execution_.dev[r]->stream;
+            auto inputs=matrix(b.normalized,2048,8),hidden=matrix(b.ple_key,8192,8);
+            for(int i=0;i<8;++i){
+                auto& image=lanes[i]->rank_[r].b;
+                auto embedding=columns(inputs,i,1),carrier=columns(hidden,i,1);
+                const Tensor token(static_cast<int*>(image.candidates.data)+step,DType::I32,{1});
+                auto pos=matrix(image.positions,1,1);
+                ops::prepare_mtp_draft_input(token,rank.weights.embedding,image.start,step-1,Config::theta,
+                    w.norm_embedding,matrix(image.draft_hidden,8192,1),w.norm_hidden,Config::eps,embedding,
+                    carrier,pos,image.short_attention_rope,stream);
+            }
+            auto projected=matrix(b.temporary,2048,8),out=matrix(b.residual,2048,32);
+            const auto fc=hidden.view({2048,32});
+            ops::volta_w8_mtp_projection(inputs,w.fc_embedding,projected,fc,w.fc_hidden,out,stream);
+            ops::mtp_hidden_fc_residual(fc,projected,w.fc_delta_down,w.fc_delta_up,w.fc_delta_gains[step-1],
+                out,*rank.workspace,stream);
+        }
+    }
+    void mtp_attention(int tokens,int start,ProposalHistory proposal,LongSelection selection,bool history_only){
         for(int r=0;r<ranks_;++r){
             set(r);auto& rank=rank_[r];
             // Every input row contributes K/V and index history. Only the
             // final query feeds a future draft hidden image or logits.
             attention(rank,10,rank.weights.draft.attention,tokens,start,false,tokens-1,execution_.dev[r]->stream,
-                proposal,hcx_draft && ranks_==4,false,selection,history_only);
+                proposal,hcx_request_ && ranks_==4,false,selection,history_only);
         }
-        if(history_only)return;
-        if(hcx_draft)hcx_draft_mix(tokens,HcStage::Moe);
-        else {reduce(1);draft_hc(tokens,HcStage::Moe,true,true);}
+    }
+    void mtp_experts(){
         for(int r=0;r<ranks_;++r){
             set(r);auto& rank=rank_[r];auto& b=rank.b;const auto& w=rank.weights.draft;const auto stream=execution_.dev[r]->stream;
             auto mixed=matrix(b.mixed,2048,1),branch=matrix(b.branch,2048,1);
             ops::sparse_moe(mixed,w.moe,branch,*rank.workspace,stream,fast_decode_,b.moe_control_counter);
         }
-        if(hcx_draft)hcx_draft_mix(tokens,HcStage::Final);
-        else {reduce(1);draft_hc(tokens,HcStage::Final,true,true);}
+    }
+    // The balanced TP4 head stores the common token bands in rank-local
+    // row order. Project those rows once for eight independent inputs, then
+    // apply each request's own prompt additions, padding and token map.
+    void packed_mtp_output(const std::array<Impl*,8>& lanes,bool alignment){
+        const int common=(alignment?Config::aligned_proposal_tokens:common_proposal_tokens)/4;
+        for(int r=0;r<4;++r){
+            set(r);
+            auto& rank=rank_[r];auto& image=rank.b;
+            auto stream=execution_.dev[r]->stream;
+            auto mixed=matrix(image.mixed,2048,8);
+            const auto& bank=rank.weights.draft.head;
+            std::array<Tensor,8> outputs,tails;
+            for(int i=0;i<8;++i){
+                auto& d=*lanes[i];auto& b=d.rank_[r].b;
+                const int count=alignment?d.alignment_width_:d.proposal_width_;
+                outputs[i]=matrix(b.logits,count,1);
+                tails[i]=(alignment?b.alignment_rows:b.proposal_rows).slice(0,common,count-common);
+                d.logits_[r]=outputs[i];
+                auto next=matrix(b.draft_hidden,8192,1);
+                copy(columns(matrix(image.residual,8192,8),i,1),next,stream);
+            }
+            ops::volta_w8_proposal_heads(mixed,bank,common,tails,outputs,*rank.workspace,stream);
+        }
+    }
+    void mtp_output(int tokens,bool autoregressive,bool indexed_alignment){
         for(int r=0;r<ranks_;++r){
             set(r);auto& rank=rank_[r];auto& b=rank.b;const auto& w=rank.weights.draft;const auto stream=execution_.dev[r]->stream;
             auto mixed=matrix(b.mixed,2048,1);
@@ -2712,7 +2925,7 @@ public:
         }
     }
     void roll_proposal_history(){
-        if(bound_head_request_ && long_mtp4_request_ && hcx_request_ && aligned_seed_request_ &&
+        if((bound_head_request_ || ranks_==2) && long_mtp4_request_ && hcx_request_ && aligned_seed_request_ &&
            frontier_-proposal_history_base_>=3072){
             const int valid=frontier_-proposal_history_base_;
             if(valid>ops::kCausalProposalMaxHistory)throw std::logic_error("rolling proposal history missed its frontier");
@@ -2778,7 +2991,8 @@ public:
         ops::mtp4_proposal_width_tp4(scores,origin.proposal_map,outputs,packets,epochs,mtp4_bonus_margin,
                                     publication,execution_,*events_);
     }
-    void rerank_proposals(int step,Vocabulary vocabulary,CausalProposalProfile history_profile){
+    void rerank_proposals(int step,Vocabulary vocabulary,CausalProposalProfile history_profile,
+                          float strength){
         const bool proposal=vocabulary==Vocabulary::Proposal;
         const bool aligned=vocabulary==Vocabulary::Aligned;
         const int stride=aligned?alignment_width_:proposal?proposal_width_:Config::vocabulary/ranks_;
@@ -2791,17 +3005,17 @@ public:
                 ? Tensor(static_cast<int*>(b.proposal_rerank_rows.data)+static_cast<int>(aligned),DType::I32,{1}) : Tensor{};
             auto scores=matrix(b.logits,stride,1);
             ops::rerank_causal_proposals(causal_history(b,history_profile),b.proposal_token_frequency,b.proposal_frontier,
-                matrix(b.candidates,step+1,1),token_ids,valid_rows,mtp4_causal_proposal_strengths[step],scores,
+                matrix(b.candidates,step+1,1),token_ids,valid_rows,strength,scores,
                 execution_.dev[rank]->stream);
         }
     }
-    void fused_proposal(int step,Vocabulary vocabulary,bool width,CausalProposalProfile history_profile){
+    ops::ProposalLane proposal_lane(int step,Vocabulary vocabulary,bool width,CausalProposalProfile history_profile){
         const bool proposal=vocabulary==Vocabulary::Proposal;
         const bool aligned=vocabulary==Vocabulary::Aligned;
         const int stride=aligned?alignment_width_:proposal?proposal_width_:Config::vocabulary/ranks_;
-        std::array<Tensor,4> scores,outputs,packets,epochs;
-        std::array<ops::ProposalRerankShard,4> rerank;
-        for(int rank=0;rank<4;++rank){
+        ops::ProposalLane lane{};
+        auto& [scores,outputs,packets,epochs,rerank,mapped,publish]=lane;
+        for(int rank=0;rank<ranks_;++rank){
             const auto& b=rank_[rank].b;
             const auto& map=aligned?b.alignment_map:proposal?b.proposal_map:b.vocabulary_map;
             const Tensor local_map(static_cast<int*>(map.data)+rank*stride,DType::I32,{stride});
@@ -2816,15 +3030,37 @@ public:
         }
         const auto& origin=rank_[0].b;
         const auto& storage=aligned?origin.alignment_map:proposal?origin.proposal_map:origin.vocabulary_map;
-        const Tensor map(storage.data,DType::I32,{4*stride});
+        const Tensor map(storage.data,DType::I32,{ranks_*stride});
         const auto publication=width
             ? ops::Mtp4WidthPublication{static_cast<unsigned*>(origin.verifier_epoch.data),width_device_}
             : ops::Mtp4WidthPublication{};
-        ops::fused_rerank_proposal_tp4(scores,map,rerank,mtp4_causal_proposal_strengths[step],
-            outputs,packets,epochs,mtp4_bonus_margin,publication,execution_,*events_);
+        mapped=map;
+        publish=publication;
+        return lane;
+    }
+    void fused_proposal(int step,Vocabulary vocabulary,bool width,CausalProposalProfile history_profile,
+                        float strength,float bonus_margin){
+        auto l=proposal_lane(step,vocabulary,width,history_profile);
+        ops::fused_rerank_proposal(std::span(l.logits).first(ranks_),l.mapped,std::span(l.rerank).first(ranks_),
+            strength,std::span(l.output).first(ranks_),std::span(l.mailboxes).first(ranks_),
+            std::span(l.epochs).first(ranks_),bonus_margin,l.publication,execution_,*events_);
+    }
+    void rerank_batch(const std::array<Impl*,8>& lanes,int step){
+        std::array<ops::ProposalLane,8> batch;
+        for(int i=0;i<8;++i)
+            batch[i]=lanes[i]->proposal_lane(step,step?Vocabulary::Proposal:Vocabulary::Aligned,
+                                            step==2,CausalProposalProfile::Short);
+        ops::fused_rerank_proposal_batch(batch,mtp4_causal_proposal_strengths[step],mtp4_bonus_margin,execution_,*events_);
     }
     void propose_device(int start,int drafts,Vocabulary seed,bool choose_width,ProposalGraphProfile profile){
         const bool causal_proposals=profile.causal!=CausalProposalProfile::None;
+        // Use a lighter history bias and admit the bonus row at a smaller
+        // third-draft margin only on the long-context dual W8 MTP4 path.
+        constexpr std::array<float,4> long_tp2_strengths{.5F,1.F,1.F,1.F};
+        const bool long_tp2=ranks_==2 && drafts==4 && profile.causal==CausalProposalProfile::Long &&
+            rank_[0].weights.head.qtype==QType::W8G128_F16S;
+        const auto& strengths=long_tp2?long_tp2_strengths:mtp4_causal_proposal_strengths;
+        const float bonus_margin=long_tp2?1.F:mtp4_bonus_margin;
         for(int rank=0;rank<ranks_;++rank){
             set(rank);
             auto& b=rank_[rank].b;
@@ -2834,11 +3070,11 @@ public:
         for(int i=0;i<drafts;++i){
             if(i)mtp_body(1,start+i-1,true,i,i==1,false,false,profile.fc_delta?i-1:-1,profile.draft_selection);
             const auto head=i?(optimized_proposals_?Vocabulary::Proposal:Vocabulary::Full):seed;
-            if(causal_proposals && packet_graphs_ && drafts==4){
-                fused_proposal(i,head,choose_width && i==2,profile.causal);
+            if(causal_proposals && (packet_graphs_ || (tp2_packet_graphs_ && head!=Vocabulary::Full)) && (drafts==4 || drafts==3)){
+                fused_proposal(i,head,choose_width && i==2,profile.causal,strengths[i],bonus_margin);
                 continue;
             }
-            if(causal_proposals)rerank_proposals(i,head,profile.causal);
+            if(causal_proposals)rerank_proposals(i,head,profile.causal,strengths[i]);
             if(choose_width && i==2)select_proposal_and_width();
             else greedy_device(1,head,packet_graphs_?i+1:-1);
             if(packet_graphs_)continue;
@@ -2856,6 +3092,113 @@ public:
     }
     // The mapped proposal IDs and full-vocabulary target winners use
     // stable pinned destinations. Both are read only after the rank join.
+    // One graph spans three autoregressive MTP steps after the aligned
+    // seed. Each rank receives one contiguous staging image. The maps and
+    // proposal histories remain lane-local, including the width publication.
+    void packed_proposals(const std::array<Impl*,8>& lanes,const std::array<int,8>& anchors){
+        constexpr int words=ingress_header_words+1;
+        std::array<int,words*8-ingress_header_words> input{};
+        std::array<int,16> widths{};
+        input[0]=anchors[0];
+        for(int i=0;i<8;++i){
+            auto& d=*lanes[i];
+            widths[2*i]=d.proposal_width_;
+            widths[2*i+1]=d.alignment_width_;
+            if(i==0)continue;
+            const int at=i*words-ingress_header_words;
+            input[at]=d.frontier_;
+            input[at+1]=d.active_gdn_slot_;
+            input[at+2]=d.next_gdn_base_;
+            input[at+3]=d.frontier_-d.proposal_history_base_;
+            input[at+4]=anchors[i];
+        }
+        if(widths!=packed_widths_){
+            packed_graphs_[proposal_slot].reset();
+            packed_graphs_[alignment_slot].reset();
+            packed_widths_=widths;
+        }
+        enqueue(input,frontier_,packed_proposal_kind,[&]{
+            for(int r=0;r<4;++r){
+                set(r);
+                auto stream=execution_.dev[r]->stream;
+                auto* base=static_cast<int*>(rank_[r].b.ingress.data);
+                for(int i=0;i<8;++i){
+                    auto& b=lanes[i]->rank_[r].b;
+                    if(i)CUDA_CHECK(cudaMemcpyAsync(b.ingress.data,base+i*words,words*sizeof(int),cudaMemcpyDeviceToDevice,stream));
+                    CUDA_CHECK(cudaMemcpyAsync(b.candidates.data,base+i*words+ingress_header_words,sizeof(int),cudaMemcpyDeviceToDevice,stream));
+                }
+            }
+            rerank_batch(lanes,0);
+            for(int step=1;step<4;++step){
+                const auto history=step==1?ProposalHistory::First:ProposalHistory::Ongoing;
+                packed_mtp_input(lanes,step);
+                // One column per request. Only row-independent transforms
+                // share this image. Attention still owns eight separate KV banks.
+                hcx_mix(8,HcStage::Attention,0,true,0,true);
+                for(int r=0;r<4;++r){
+                    set(r);
+                    auto& image=rank_[r].b;
+                    const auto& w=rank_[r].weights.draft.attention;
+                    ops::volta_w8_qsa_projection(matrix(image.mixed,2048,8),{&w.q,&w.k,&w.v,&w.index_qk},
+                        {matrix(image.projection,2048,8),matrix(image.k,256,8),matrix(image.v,256,8),
+                         matrix(image.index_projection,640,8)},*rank_[r].workspace,execution_.dev[r]->stream,false);
+                    for(int i=0;i<8;++i){
+                        auto& d=*lanes[i];auto& rank=d.rank_[r];
+                        d.attention(rank,10,rank.weights.draft.attention,1,d.frontier_+step-1,false,0,
+                            execution_.dev[r]->stream,history,true,false,LongSelection::Fresh,false,0,
+                            nullptr,nullptr,true,nullptr,nullptr,&image,i);
+                    }
+                }
+                packed_mtp_tail();
+                packed_mtp_output(lanes,false);
+                rerank_batch(lanes,step);
+            }
+        },nullptr,false,false,{},true);
+        for(auto* d:lanes){
+            d->aligned_logits_=false;
+            d->mtp_frontier_=d->frontier_+3;
+        }
+    }
+    void packed_mtp_tail(){
+        hcx_mix(8,HcStage::Moe,0,false,0,true);
+        for(int r=0;r<4;++r){
+            set(r);
+            auto& rank=rank_[r];auto& b=rank.b;
+            auto x=matrix(b.mixed,2048,8),out=matrix(b.branch,2048,8);
+            ops::sparse_moe(x,rank.weights.draft.moe,out,*rank.workspace,execution_.dev[r]->stream,
+                true,b.moe_control_counter);
+        }
+        hcx_mix(8,HcStage::Final,0,false,0,true);
+    }
+    void stage_alignment_tail(int accepted,Impl& leader,int lane){
+        // The leader runs first. Its own accepted row can move to row zero
+        // before any sibling writes a column into the same scratch image.
+        for(int r=0;r<4;++r){
+            set(r);
+            auto& b=rank_[r].b;
+            auto& image=leader.rank_[r].b;
+            const auto stage=[&](Tensor src,Tensor dst,int width){
+                auto from=columns(matrix(src,width,accepted),accepted-1,1);
+                auto to=columns(matrix(dst,width,8),lane,1);
+                if(from.data!=to.data)copy(from,to,execution_.dev[r]->stream);
+            };
+            stage(b.residual,image.residual,8192);
+            stage(b.conv,image.conv,1024);
+            stage(b.injection,image.injection,4);
+        }
+    }
+    void enqueue_mtp4(int anchor){
+        const int start=frontier_;
+        const auto seed=aligned_logits_?Vocabulary::Aligned:Vocabulary::Full;
+        const ProposalGraphProfile profile{.causal=causal_profile(start),
+            .fc_delta=rank_[0].weights.draft.fc_delta_down.data!=nullptr};
+        std::array<std::int32_t,5> ids{anchor};
+        enqueue(ids,start,aligned_logits_?mtp_indexed_proposal_graph:mtp_proposal_graph,[&]{
+            propose_device(start,4,seed,true,profile);
+        },nullptr,false,false,profile);
+        aligned_logits_=false;
+        mtp_frontier_=start+3;
+    }
     void publish_verification(int drafts,int width){
         greedy_device(width);
         set(0);
@@ -2879,12 +3222,12 @@ public:
         const bool indexed_seed=aligned_logits_;
         const auto seed=indexed_seed?Vocabulary::Aligned:Vocabulary::Full;
         const bool use_causal=drafts<=static_cast<int>(mtp4_causal_proposal_strengths.size()) &&
-            (early || indexed_seed || long_mtp4_request_ || tp2_aligned_draft_request_);
-        const bool use_fc=hcx_request_ && drafts==4 && rank_[0].weights.draft.fc_delta_down.data &&
-            (long_mtp4_request_ || (early && start+5<=ops::kGqaShortDensePositionLimit));
+            (early || (drafts==3 && early_verify_request_) || indexed_seed || long_mtp4_request_ || tp2_aligned_draft_request_);
+        const bool use_fc=hcx_request_ && (drafts==4 || drafts==3) && rank_[0].weights.draft.fc_delta_down.data &&
+            (long_mtp4_request_ || ((early || (drafts==3 && early_verify_request_)) && start+drafts+1<=ops::kGqaShortDensePositionLimit));
         const bool retain=can_retain_long_attention(start);
-        const auto target_selection=retain && drafts==4
-            ? (long_target_round_++ % (bound_head_request_?2:long_target_refresh_rounds)==0?LongSelection::Refresh:LongSelection::Reuse)
+        const auto target_selection=retain && (drafts==4 || drafts==3)
+            ? (long_target_round_++ % ((bound_head_request_ || ranks_==2)?2:long_target_refresh_rounds)==0?LongSelection::Refresh:LongSelection::Reuse)
             : LongSelection::Fresh;
         const ProposalGraphProfile profile{
             .causal=use_causal?available_history:CausalProposalProfile::None,.fc_delta=use_fc,
@@ -2892,7 +3235,7 @@ public:
             .draft_selection=retain && long_draft_selection_ready_?LongSelection::Reuse:LongSelection::Fresh};
         std::array<std::int32_t,6> ingress{anchor};
         const auto input=std::span(ingress).first(width);
-        if(early){
+        if(early && (ranks_==4 || available_history!=CausalProposalProfile::None)){
             enqueue(input,start,indexed_seed?mtp_indexed_proposal_graph:mtp_proposal_graph,[&]{
                 propose_device(start,drafts,seed,true,profile);
             },nullptr,false,false,profile);
@@ -2924,7 +3267,7 @@ public:
         for(int id:ids)if(id<0 || id>=Config::vocabulary)throw std::invalid_argument("Qwen4 alignment token outside vocabulary");
     }
     void commit_and_align(std::span<const std::int32_t> ids,bool continuing,const std::function<void()>& append,
-                          bool history_only,bool target_committed=false){
+                          bool history_only,bool target_committed=false,Impl* packed=nullptr,int lane=0){
         if(!target_committed)validate_alignment(ids);
         // DF2 intervals maintain the same bounded native proposal history.
         roll_proposal_history();
@@ -2955,7 +3298,7 @@ public:
         const bool retain=!history_only && can_retain_long_attention(frontier_);
         const ProposalGraphProfile profile{
             .causal=indexed_alignment?causal_profile(frontier_):CausalProposalProfile::None,
-            .target_committed=target_committed,
+            .target_committed=target_committed,.packed_alignment=packed!=nullptr,
             .draft_selection=retain?LongSelection::Refresh:LongSelection::Fresh};
         enqueue(ids,frontier_,kind,[&]{
             if(replay_gdn)fork_gdn_replay(accepted);
@@ -2973,7 +3316,12 @@ public:
             if(!short_fp16_attention(1))for(int r=0;r<ranks_;++r){
                 set(r);auto& state=rank_[r].b.index[10];copy(state.proposal_history,state.history,execution_.dev[r]->stream);
             }
-            mtp_body(accepted,frontier_,false,-1,false,true,indexed_alignment,-1,profile.draft_selection,history_only);
+            if(packed){
+                mtp_input(accepted,false,-1,ProposalHistory::None,true,-1,false);
+                hcx_draft_mix(accepted,HcStage::Attention);
+                mtp_attention(accepted,frontier_,ProposalHistory::None,profile.draft_selection,false);
+                stage_alignment_tail(accepted,*packed,lane);
+            }else mtp_body(accepted,frontier_,false,-1,false,true,indexed_alignment,-1,profile.draft_selection,history_only);
             if(replay_gdn)join_gdn_replay();
         },alignment_input,replay_gdn,false,profile);
         long_draft_selection_ready_=retain;
@@ -3014,14 +3362,17 @@ public:
         std::array<DecodeGraphExecutable,4> local_executable;
     };
     struct WideGraph {int tokens=0;bool dense=false;std::unique_ptr<Graph> graph;};
-    std::array<std::unique_ptr<Graph>,2> packed_graphs_;
+    static constexpr int packed_verifier_kind=910,packed_proposal_kind=911,packed_alignment_kind=912;
+    static constexpr int proposal_slot=2,alignment_slot=3;
+    std::array<int,16> packed_widths_{};
+    std::array<std::unique_ptr<Graph>,4> packed_graphs_;
     std::unique_ptr<Graph> packed_commit_;
     std::array<WideGraph,2> wide_graphs_;
     std::array<std::unique_ptr<Graph>,maximum_external_verifier_tokens+1> external_head_graphs_;
     std::vector<std::unique_ptr<DecodeGraphPeerBridge>> external_head_bridges_;
     bool cuda_graph_=false,fast_decode_=false,graph_body_=false;
     bool packet_graphs_=false,tp2_packet_graphs_=false;
-    bool row_prefill_=false;
+    bool row_prefill_=false,live_prefill_=false;
     bool hcx_enabled_=false,hcx_request_=false;
     bool bound_head_request_=false;
     bool optimized_proposals_=false;
@@ -3061,21 +3412,37 @@ public:
 TextDecoder::TextDecoder(std::span<const ModelView> weights,ExecutionContext& execution,int context,int chunk,
                          bool cuda_graph,bool fast_decode,bool optimized_proposals,bool short_dense_attention,
                          bool overlap_short_verifier,bool early_verify,bool hcx_w16,bool mtp_draft_dense_attention,
-                         bool mtp_target_dense_attention,bool long_mtp4,int vision_max_tokens,const RamKvOptions& ram_kv,int vision_max_item_tokens,bool cpu_vision,bool dflash_resources,const TextDecoder* shared,bool row_prefill,bool long_df2)
+                         bool mtp_target_dense_attention,bool long_mtp4,int vision_max_tokens,const RamKvOptions& ram_kv,int vision_max_item_tokens,bool cpu_vision,bool dflash_resources,const TextDecoder* shared,bool row_prefill,bool long_df2,bool mtp_batch)
     :impl_(std::make_unique<Impl>(weights,execution,context,chunk,cuda_graph,fast_decode,optimized_proposals,
                                  short_dense_attention,overlap_short_verifier,early_verify,hcx_w16,mtp_draft_dense_attention,
-                                 mtp_target_dense_attention,long_mtp4,vision_max_tokens,ram_kv,vision_max_item_tokens,cpu_vision,dflash_resources,shared?shared->impl_.get():nullptr,long_df2)){impl_->row_prefill_=row_prefill;}
+                                 mtp_target_dense_attention,long_mtp4,vision_max_tokens,ram_kv,vision_max_item_tokens,cpu_vision,dflash_resources,shared?shared->impl_.get():nullptr,long_df2,mtp_batch)){impl_->row_prefill_=row_prefill;}
 TextDecoder::~TextDecoder()=default;
-void TextDecoder::reset(std::size_t prompt_tokens,bool greedy_without_logits){impl_->reset(prompt_tokens,greedy_without_logits);}
+void TextDecoder::reset(std::size_t prompt_tokens,bool greedy_without_logits,bool media){impl_->reset(prompt_tokens,greedy_without_logits,media);}
 void TextDecoder::set_vision(const PreparedPrompt& prompt,std::size_t cached_tokens){impl_->set_vision(prompt,cached_tokens);}
-bool TextDecoder::prefix_prefill_compatible(std::size_t a,std::size_t b)const noexcept{
-    return impl_->prefix_prefill_compatible(a,b);
+bool TextDecoder::prefix_prefill_compatible(std::size_t a,std::size_t b,bool media)const noexcept{
+    return impl_->prefix_prefill_compatible(a,b,media);
 }
 std::size_t TextDecoder::prefix_checkpoint_bytes()const{return impl_->prefix_checkpoint_bytes();}
 void TextDecoder::save_prefix_target_logits(std::span<std::byte> image){impl_->save_prefix_target_logits(image);}
+TextDecoder::RamPrefix TextDecoder::ram_prefix()const{
+    // TP2 applies one jointly ranked logical selection on both ranks.
+    return {impl_->rank_[0].allocation.ram_mapping(),impl_->ram_rank_frontier_};
+}
+void TextDecoder::restore_ram_prefix(const RamPrefix& prefix,bool replay){
+    impl_->sync();
+    for(int r=0;r<impl_->ranks_;++r){
+        impl_->set(r);
+        impl_->rank_[r].allocation.restore_ram_mapping(prefix.mapping,replay,impl_->execution_.dev[r]->stream);
+    }
+    impl_->ram_rank_frontier_=prefix.rank_frontier;
+    impl_->ram_window_pages_=prefix.mapping.limit;
+    impl_->sync();
+}
 std::vector<std::byte> TextDecoder::archive_prefix(int begin,int end){
     std::size_t bytes=0;
     impl_->prefix_range(begin,end,[&](int,auto*,std::size_t n){bytes+=n;});
+    for(int r=0;r<impl_->ranks_;++r)
+        bytes+=impl_->rank_[r].allocation.snapshot_bytes((end+63)/64-begin/64);
     std::vector<std::byte> image(bytes);
     impl_->transfer_range<true>(begin,end,image);
     return image;
@@ -3083,10 +3450,10 @@ std::vector<std::byte> TextDecoder::archive_prefix(int begin,int end){
 void TextDecoder::replay_prefix(int begin,int end,std::span<const std::byte> data){
     impl_->transfer_range<false>(begin,end,data);
 }
-void TextDecoder::save_prefix_checkpoint(std::span<std::byte> image){impl_->save_prefix_checkpoint(image);}
+void TextDecoder::save_prefix_checkpoint(std::span<std::byte> image,const std::byte* identity){impl_->save_prefix_checkpoint(image,identity);}
 void TextDecoder::restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,
-                                            std::span<const std::int32_t> prompt,bool greedy_without_logits){
-    impl_->restore_prefix_checkpoint(frontier,image,prompt,greedy_without_logits);
+                                            std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media){
+    impl_->restore_prefix_checkpoint(frontier,image,prompt,greedy_without_logits,media);
 }
 void TextDecoder::restore_prefix_draft(std::span<const std::byte> image){impl_->restore_prefix_draft(image);}
 void TextDecoder::set_proposal_vocabulary(std::span<const std::int32_t> ids){impl_->set_proposal_vocabulary(ids);}
@@ -3094,6 +3461,48 @@ void TextDecoder::prefill(std::span<const std::int32_t> ids,int start){impl_->ru
 void TextDecoder::verify(std::span<const std::int32_t> ids,int start){impl_->run(ids,start,true);}
 bool TextDecoder::dense_external_block()const noexcept{
     return impl_->fully_dense_short_qsa(8,impl_->frontier_);
+}
+bool TextDecoder::can_pack_mtp4()const noexcept{
+    const auto& d=*impl_;
+    return d.mtp_ && !d.dflash_resources_ && d.verifier_width_==8 && d.hcx_request_ &&
+        d.packet_graphs_ && d.cuda_graph_ && d.early_verify_request_ && !d.observer_ &&
+        d.frontier_+8<=d.capacity_ && dense_external_block();
+}
+std::array<SpeculativeVerification,8> TextDecoder::verify_mtp4_batch(
+    const std::array<TextDecoder*,8>& decoders,const std::array<int,8>& anchors){
+    auto& leader=*decoders[0]->impl_;
+    std::array<Impl*,8> lanes;
+    for(int i=0;i<8;++i){
+        auto& d=*decoders[i]->impl_;
+        lanes[i]=&d;
+        d.begin_drafts();
+    }
+    const bool aligned=std::all_of(lanes.begin(),lanes.end(),[](const auto* d){
+        const auto& w=d->rank_[0].weights.draft;
+        return w.head.qtype==QType::W8G128_F16S && w.attention.q.qtype==QType::W8G128_F16S && w.fc_embedding.qtype==QType::W8G128_F16S && w.fc_hidden.qtype==QType::W8G128_F16S &&
+            w.fc_delta_down.data && d->optimized_proposals_ && d->aligned_logits_ && d->causal_profile(d->frontier_)==CausalProposalProfile::Short;
+    });
+    if(aligned)leader.packed_proposals(lanes,anchors);
+    else for(int i=0;i<8;++i)lanes[i]->enqueue_mtp4(anchors[i]);
+    const std::array<int,8> unused{};
+    leader.enqueue(unused,leader.frontier_,Impl::packed_verifier_kind,[&]{leader.packed_body(lanes);},nullptr,true,true,{},true);
+    leader.sync();
+    std::array<SpeculativeVerification,8> results;
+    for(int i=0;i<8;++i){
+        auto& d=*lanes[i];
+        d.pending_=8;
+        d.pending_gdn_record_=true;
+        d.last_main_width_=8;
+        for(int r=0;r<4;++r){
+            // The tiled greedy verifier publishes only winners. Its logits
+            // are scratch and cannot be consumed after the final tile.
+            d.logits_[r]=d.bound_head_request_?Tensor{}:matrix(d.rank_[r].b.logits,Config::vocabulary/4,5);
+            d.hidden_[r]=matrix(d.rank_[r].b.target_hidden,8192,5);
+        }
+        const auto width=d.wait_verify_width();
+        results[i]={{d.ingress_->proposals,d.ingress_->proposals+4},{d.ingress_->targets,d.ingress_->targets+width}};
+    }
+    return results;
 }
 bool TextDecoder::can_pack_external()const noexcept{
     const auto& d=*impl_;
@@ -3198,19 +3607,20 @@ const ops::PeerEvents& TextDecoder::peer_events()const{
     if(!impl_->events_)throw std::logic_error("Qwen4 peer transport requires a parallel execution domain");
     return *impl_->events_;
 }
-void TextDecoder::commit_external_batch(const std::array<TextDecoder*,8>& lanes,
+void TextDecoder::commit_verifier_batch(const std::array<TextDecoder*,8>& lanes,
     const std::array<int,8>& counts,const std::function<void()>& append,
-    std::span<const ExternalAlignment> alignments){
+    std::span<const VerifierAlignment> alignments){
     auto& leader=*lanes[0]->impl_;
-    if(alignments.size()!=(leader.mtp_?8:0))throw std::logic_error("invalid DF2 batch alignment count");
+    if(alignments.size()!=(leader.mtp_?8:0))throw std::logic_error("invalid verifier batch alignment count");
     for(int i=0;i<8;++i){
         auto& d=*lanes[i]->impl_;
-        if(!d.pending_gdn_record_ || d.pending_!=8 || d.mtp_!=leader.mtp_ || !d.dflash_resources_ ||
-           counts[i]<1 || counts[i]>d.pending_ || !lanes[i]->can_pack_external())
-            throw std::logic_error("expected packed DF2 commit");
+        if(!d.pending_gdn_record_ || d.pending_!=8 || d.mtp_!=leader.mtp_ ||
+           counts[i]<1 || counts[i]>(d.dflash_resources_?8:5) ||
+           !(d.dflash_resources_?lanes[i]->can_pack_external():lanes[i]->can_pack_mtp4()))
+            throw std::logic_error("expected packed verifier commit");
         if(d.mtp_){
             const auto ids=alignments[i].shifted_ids;
-            if(ids.size()!=counts[i])throw std::logic_error("invalid shifted DF2 acceptance length");
+            if(ids.size()!=counts[i])throw std::logic_error("invalid shifted verifier acceptance length");
             d.validate_alignment(ids);
         }
     }
@@ -3265,17 +3675,32 @@ void TextDecoder::commit_external_batch(const std::array<TextDecoder*,8>& lanes,
     };
     try{
         leader.graph_launcher_->launch(launches);
-        append();
+        if(append)append();
     }catch(...){join();throw;}
     join();
     // The wait above protects the GDN slot words in ingress and lexical
     // records in ple_key before the MTP graphs reuse both for alignment.
+    bool packed=!leader.dflash_resources_ && leader.packed_graphs_[Impl::proposal_slot]!=nullptr;
+    for(int i=0;packed && i<8;++i){
+        const auto& d=*lanes[i]->impl_;
+        packed=alignments[i].continuing && !alignments[i].history_only && d.aligned_seed_request_ &&
+            leader.packed_widths_[2*i+1]==d.alignment_width_;
+    }
     for(int i=0;i<8;++i){
         auto& d=*lanes[i]->impl_;
         if(d.mtp_){
             const auto& a=alignments[i];
-            d.commit_and_align(a.shifted_ids,a.continuing,{},a.history_only,true);
+            d.commit_and_align(a.shifted_ids,a.continuing,{},a.history_only,true,packed?&leader:nullptr,i);
         }else d.finish_target_commit(counts[i]);
+    }
+    if(packed){
+        const std::array<int,8> unused{};
+        leader.enqueue(unused,leader.frontier_,Impl::packed_alignment_kind,[&]{
+            leader.packed_mtp_tail();
+            std::array<Impl*,8> batch;
+            for(int i=0;i<8;++i)batch[i]=lanes[i]->impl_.get();
+            leader.packed_mtp_output(batch,true);
+        },nullptr,false,true,{},true);
     }
 }
 void TextDecoder::enqueue_external_commit(int accepted,const std::function<void()>& append){

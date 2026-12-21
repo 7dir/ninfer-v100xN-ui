@@ -8,10 +8,48 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
+#include <mutex>
+#include <deque>
 #include <stdexcept>
 
 namespace ninfer::targets::qwen4_35b_a3b {
+// Cache immutable pixel-dependent data only. Prompt positions and token
+// spans are rebuilt for each request, including historical branches.
+struct PatchCache {
+    struct Entry {
+        std::array<std::uint8_t,32> digest;
+        std::array<int,3> grid;
+        std::shared_ptr<const std::vector<std::uint16_t>> patches;
+    };
+    std::deque<Entry> entries;
+    std::mutex mutex;
+    MediaCacheSummary stats;
+    explicit PatchCache(std::size_t capacity){stats.capacity_bytes=capacity;}
+    bool lookup(VisionItem& item){
+        std::lock_guard lock(mutex);
+        for(const auto& entry:entries)if(entry.digest==item.content_digest){
+            item.grid=entry.grid;item.storage=entry.patches;item.patches=*item.storage;
+            ++stats.hits;
+            return true;
+        }
+        ++stats.misses;
+        return false;
+    }
+    void insert(const VisionItem& item){
+        std::lock_guard lock(mutex);
+        const auto bytes=item.patches.size_bytes();
+        if(bytes>stats.capacity_bytes){++stats.oversize_bypasses;return;}
+        for(const auto& entry:entries)if(entry.digest==item.content_digest)return;
+        while(stats.retained_bytes>stats.capacity_bytes-bytes){
+            stats.retained_bytes-=entries.front().patches->size()*sizeof(std::uint16_t);
+            entries.pop_front();++stats.evictions;
+        }
+        entries.push_back({item.content_digest,item.grid,item.storage});
+        stats.retained_bytes+=bytes;stats.entries=entries.size();
+    }
+};
 namespace {
 using media::decode::kVisionMerge;
 using media::decode::kVisionPatch;
@@ -45,7 +83,7 @@ VisionItem allocate_vision_item(MediaKind kind,int temporal,media::decode::Image
     if(merged_tokens>remaining_tokens)
         throw RequestError(RequestErrorKind::MediaBudgetExceeded,"Qwen4 Vision tokens exceed the prompt budget");
     remaining_tokens-=merged_tokens;
-    item.patches.resize(raw_patches*kVisionPatchFeatures);
+
     item.token_spans.reserve(temporal);
     return item;
 }
@@ -53,10 +91,18 @@ VisionItem allocate_vision_item(MediaKind kind,int temporal,media::decode::Image
 VisionItem prepare_image(const OwnedMedia& media,const media::decode::Policy& policy,
                          std::size_t& remaining_tokens){
     auto image=media::decode::decode_image(media.bytes,policy);
-    const auto size=media::decode::smart_resize_image(image.height,image.width,image_min_pixels,image_max_pixels);
+    // Live screen updates already carry the requested pixel density. Only
+    // aligned strips use their native resolution under this opt-in profile.
+    const auto* delta=std::getenv("NINFER_QWEN4_DELTA");
+    const bool aligned=delta && std::string_view(delta)=="1" && image.width%32==0 &&
+                       image.height%32==0 && image.width>=64 && image.height>=64;
+    const auto size=media::decode::smart_resize_image(image.height,image.width,
+        aligned?4096:image_min_pixels,image_max_pixels);
     auto item=allocate_vision_item(media.kind,1,size,remaining_tokens);
+    auto rows=std::make_shared<std::vector<std::uint16_t>>(std::size_t(item.grid[1])*item.grid[2]*kVisionPatchFeatures);
     image=media::decode::resize_bicubic(image,size,policy.checkpoint);
-    media::decode::write_vision_patch_pair(image,image,item.patches,policy.checkpoint);
+    media::decode::write_vision_patch_pair(image,image,*rows,policy.checkpoint);
+    item.storage=rows;item.patches=*rows;
     return item;
 }
 
@@ -69,7 +115,9 @@ VisionItem prepare_video(const OwnedMedia& media,const media::decode::Policy& po
     const auto size=media::decode::smart_resize_video(static_cast<int>(frames),video.height,video.width,
         video_min_pixels,video_max_pixels);
     auto item=allocate_vision_item(media.kind,temporal,size,remaining_tokens);
-    const auto pair_elements=item.patches.size()/temporal;
+    const auto pair_elements=std::size_t(item.grid[1])*item.grid[2]*kVisionPatchFeatures;
+    auto rows=std::make_shared<std::vector<std::uint16_t>>(pair_elements*temporal);
+    item.storage=rows;item.patches=*rows;
     timestamps.reserve(temporal);
     for(int group=0;group<temporal;++group){
         policy.checkpoint();
@@ -80,7 +128,7 @@ VisionItem prepare_video(const OwnedMedia& media,const media::decode::Policy& po
         if(second!=first)
             video.frames[second]=media::decode::resize_bicubic(video.frames[second],size,policy.checkpoint);
         media::decode::write_vision_patch_pair(video.frames[first],video.frames[second],
-            std::span(item.patches).subspan(static_cast<std::size_t>(group)*pair_elements,pair_elements),
+            std::span(*rows).subspan(static_cast<std::size_t>(group)*pair_elements,pair_elements),
             policy.checkpoint);
         video.frames[first]={};
         video.frames[second]={};
@@ -101,8 +149,27 @@ void append_timestamp(std::vector<TokenId>& ids,double time,const text::Tiktoken
     ids.insert(ids.end(),tokens.begin(),tokens.end());
 }
 
+// The tower still receives all patches. Keep every nonuniform cell plus
+// a coarse spatial lattice on flat backgrounds for screen navigation.
+void select_screen_rows(VisionItem& item){
+    const int cols=item.grid[2]/kVisionMerge;
+    const int rows=item.grid[1]/kVisionMerge;
+    constexpr int plane=kVisionPatch*kVisionPatch;
+    for(int row=0;row<rows*cols;++row){
+        bool keep=(row%cols)%3==0 && (row/cols)%3==0;
+        const auto* cell=item.patches.data()+row*4*kVisionPatchFeatures;
+        for(int p=0;p<4 && !keep;++p)for(int c=0;c<3 && !keep;++c){
+            const auto* first=cell+p*kVisionPatchFeatures+c*2*plane;
+            const auto value=cell[c*2*plane];
+            keep=std::any_of(first,first+plane,[value](auto x){return x!=value;});
+        }
+        if(keep)item.selected_rows.push_back(row);
+    }
+    if(item.selected_rows.size()==static_cast<std::size_t>(cols*rows))item.selected_rows.clear();
+}
+
 void prepare_vision(EncodedChat& encoded,PreparedPrompt& prompt,const text::TiktokenBpe& tokenizer,
-                    std::size_t token_budget,const PreparationControl& control){
+                    std::size_t token_budget,const PreparationControl& control,PatchCache& cache,bool screen){
     if(token_budget==0)throw std::invalid_argument("Qwen4 Vision is disabled");
     if(encoded.media.size()>token_budget)
         throw RequestError(RequestErrorKind::MediaBudgetExceeded,"Qwen4 media count exceeds the Vision token budget");
@@ -127,11 +194,25 @@ void prepare_vision(EncodedChat& encoded,PreparedPrompt& prompt,const text::Tikt
         auto& media=encoded.media[next_media++];
         policy.checkpoint();
         std::vector<double> timestamps;
-        auto item=kind==MediaKind::Image?prepare_image(media,policy,remaining_tokens)
-            :prepare_video(media,policy,remaining_tokens,timestamps);
-        item.content_digest=sha256(media.bytes,policy.checkpoint);
+        VisionItem item;
+        const auto digest=sha256(media.bytes,policy.checkpoint);
+        item.content_digest=digest;
+        if(kind==MediaKind::Image && cache.lookup(item)){
+            const auto merged=item.patches.size()/(kVisionPatchFeatures*kVisionMerge*kVisionMerge);
+            if(merged>remaining_tokens)
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded,"Qwen4 Vision tokens exceed the prompt budget");
+            remaining_tokens-=merged;
+            ++prompt.preparation.media_cache_hits;
+            prompt.preparation.reused_patch_bytes+=item.patches.size_bytes();
+        }else{
+            item=kind==MediaKind::Image?prepare_image(media,policy,remaining_tokens)
+                :prepare_video(media,policy,remaining_tokens,timestamps);
+            item.content_digest=digest;
+            if(kind==MediaKind::Image){cache.insert(item);++prompt.preparation.media_cache_misses;}
+        }
         prompt.preparation.raw_patches+=item.patches.size()/kVisionPatchFeatures;
-        const std::size_t count=static_cast<std::size_t>(item.grid[1]/kVisionMerge)*(item.grid[2]/kVisionMerge);
+        if(screen && kind==MediaKind::Image)select_screen_rows(item);
+        const std::size_t count=item.selected_rows.empty()?static_cast<std::size_t>(item.grid[1]/kVisionMerge)*(item.grid[2]/kVisionMerge):item.selected_rows.size();
         for(int group=0;group<item.grid[0];++group){
             // The original processor replaces only the single pad. The video's
             // enclosing encoder delimiters remain around the timestamped blocks.
@@ -151,7 +232,7 @@ void prepare_vision(EncodedChat& encoded,PreparedPrompt& prompt,const text::Tikt
     prompt.preparation.media_items=next_media;
     prompt.preparation.vision_tokens=token_budget-remaining_tokens;
     prompt.preparation.patch_bytes=prompt.preparation.raw_patches*kVisionPatchFeatures*sizeof(std::uint16_t);
-    prompt.preparation.built_patch_bytes=prompt.preparation.patch_bytes;
+    prompt.preparation.built_patch_bytes=prompt.preparation.patch_bytes-prompt.preparation.reused_patch_bytes;
 }
 
 void assign_vision_positions(PreparedPrompt& prompt){
@@ -174,7 +255,9 @@ void assign_vision_positions(PreparedPrompt& prompt){
         const int rows=item.grid[1]/kVisionMerge,columns=item.grid[2]/kVisionMerge;
         for(const auto& span:item.token_spans){
             text(span.begin);
-            for(int y=0;y<rows;++y)for(int x=0;x<columns;++x){
+            for(std::size_t i=0;i<span.count;++i){
+                const int index=item.selected_rows.empty()?static_cast<int>(i):item.selected_rows[i];
+                const int y=index/columns,x=index%columns;
                 temporal[cursor]=position;
                 height[cursor]=position+y;
                 width[cursor++]=position+x;
@@ -309,9 +392,9 @@ void OutputSession::validate_output_capacity(std::uint32_t tokens)const{
         throw RequestError(RequestErrorKind::ContextLengthExceeded,"Qwen4 thinking budget must leave a closing token and an answer token");
 }
 Frontend::Frontend(std::string_view ranks,std::string_view config,std::string_view generation,
-                   std::uint32_t vision_max_tokens,std::uint32_t vision_max_item_tokens)
+                   std::uint32_t vision_max_tokens,std::uint32_t vision_max_item_tokens,std::size_t cache_bytes,bool screen)
     :tokenizer_(std::make_shared<const text::TiktokenBpe>(make_tokenizer(ranks,config))),
-     vision_max_tokens_(vision_max_tokens),vision_max_item_tokens_(vision_max_item_tokens){
+     cache_(std::make_shared<PatchCache>(vision_max_tokens?cache_bytes:0)),vision_max_tokens_(vision_max_tokens),vision_max_item_tokens_(vision_max_item_tokens),screen_(screen){
     if(vision_max_tokens_ && (!vision_max_item_tokens_ || vision_max_item_tokens_>kMaximumVisionTokenBudget))
         throw std::invalid_argument("Qwen4 Vision per-item token budget exceeds the supported bounds");
     if(vision_max_tokens_>kMaximumQwen4VisionTokenBudget)
@@ -319,15 +402,27 @@ Frontend::Frontend(std::string_view ranks,std::string_view config,std::string_vi
     defaults_.token_ids=nlohmann::json::parse(generation).at("eos_token_id").get<std::vector<TokenId>>();
     for(auto id:defaults_.token_ids)(void)tokenizer_->token_bytes(id);
 }
+MediaCacheSummary Frontend::media_cache_summary()const noexcept{
+    std::lock_guard lock(cache_->mutex);
+    return cache_->stats;
+}
+std::string Frontend::live_text(std::span<const TokenId> ids)const{
+    std::string text;
+    for(auto id:ids)text+=tokenizer_->token_bytes(id);
+    return text;
+}
 PreparedPrompt Frontend::prepare(PromptInput input,const PreparationControl& control)const{
     const auto start=Clock::now();
+    const bool preread=input.options.visual_preread;
+    const bool compact=!preread && (screen_ || input.options.compact_screen);
     auto encoded=encode_chat(*tokenizer_,std::move(input),control);PreparedPrompt prompt;
+    prompt.visual_preread=preread;
     prompt.starts_in_reasoning=encoded.starts_in_reasoning;
     prompt.preparation.tokenize_seconds=std::chrono::duration<double>(Clock::now()-start).count();
     if(encoded.media.empty())prompt.ids=std::move(encoded.ids);
     else{
         const auto media_start=Clock::now();
-        try{prepare_vision(encoded,prompt,*tokenizer_,vision_max_tokens_,control);}
+        try{prepare_vision(encoded,prompt,*tokenizer_,vision_max_tokens_,control,*cache_,compact);}
         catch(const media::decode::Error& error){
             throw RequestError(RequestErrorKind::MediaBudgetExceeded,error.what());
         }

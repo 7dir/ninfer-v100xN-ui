@@ -1,4 +1,4 @@
-# NInfer terminal launcher
+# fly terminal launcher
 
 Run from a local terminal or SSH session with Python 3.11+ and curses (standard library on Linux).
 No GUI, pip packages, GPU allocation or driver changes are required to open the launcher.
@@ -24,6 +24,8 @@ greedy requests. The long-context experiment requires the explicit CLI flag `--q
 
 ### 35B DFlash2-7 and adaptive MTP4
 
+In the development build, press `c` to see per-device 35B memory estimates alongside the launch command. Automatic capacity uses the requested context for planning.
+
 Press `p` on the 35B page or pass a preset to `--profile`. Supply a W16 `.ninfer`
 with embedded DFlash2 weights. The launcher accepts original BF16, FP8 QKVO and
 FP8 projections. For eight requests use `fp8-projections-v1` and direct P2P
@@ -38,6 +40,7 @@ to enable grouped draft execution. Native MTP4 remains the page default.
 
 These presets enable TP4, Fast Decode, CUDA Graphs, W16 HC and greedy text
 decoding with complete INT8 GPU KV. They enable prefix reuse and disable Vision and RAM-KV.
+In development builds, single-request TP4 DF2 and adaptive presets can enable CPU or GPU Vision with a visual tower in the artifact.
 Keep presence and frequency penalties at zero. The default output limit is
 1024 tokens for eight requests or 4096 for one, subject to remaining context.
 Each request reserves independent KV capacity. Increasing context and concurrency
@@ -106,12 +109,19 @@ keep model/request defaults. The context ceiling is 262144 on 27B and 1048576 on
 admit one request. Vision defaults to CPU, with GPU available
 for complete GPU KV. The default thinking cap is 30000 tokens.
 Its experimental TP2 Text/CPU Vision RAM-KV controls reserve a smaller GPU window and archive
-original Q8 KV in host memory. Attention after eviction is approximate; prefix reuse
-is disabled and GPU Vision is unavailable. The combined CPU Vision/RAM-KV route
-still awaits real-model qualification. W8/N8K16 artifacts admit TP2 with Fast Decode; packed
-W13/W2 and the experimental `tp2-mtp4` W16 text profile also admit TP2. FC32,
-short dense attention and early verification retain TP4. Automatic GPU capacity
-resolves against available memory.
+original Q8 KV in host memory. Attention after eviction is approximate. TP2 FC32 presets
+enable CPU Vision, 4096 visual tokens per request and 1048576 tokens of
+prefix history. Branch storage is separate from the active RAM-KV budget. W8/N8K16 artifacts admit TP2 with Fast Decode; packed
+W13/W2 and the experimental `tp2-mtp4` W16 text profile also admit TP2. The TP2 FC32 presets also use short dense attention and early verification.
+Select `tp2-mtp4-1m` for 16 GB cards or `tp2-mtp4-32g` for complete GPU KV
+on 32 GB cards. Both select the 1208 W8 FC32 file. Experimental
+`tp2-mtp4-bf16` uses the indexed TP4 file with a BF16 target, W8 draft,
+and prefix reuse. The 16 GB presets retain 1M logical tokens with RAM-KV. The GPU
+budget defaults to 286720 tokens. Host KV covers the full context. A zero GPU
+budget selects automatic sizing with 160 MiB of planned headroom.
+Evicted pages remain in host memory and retrieval is approximate. Disabling
+RAM-KV with automatic KV capacity limits context to the full GPU window. See the
+[profile table](qwen4-release.md#recommended-configuration) for file names.
 
 For experimental residual projection, start from `quasar-mtp4` and edit
 **ESP strength % (0 off)**. Try 25%. The launcher supplies the QUASAR v3 vector file

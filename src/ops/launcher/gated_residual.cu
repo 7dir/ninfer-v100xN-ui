@@ -20,7 +20,7 @@
 namespace ninfer::ops {
 namespace {
 template<class A16>
-__global__ void normalize_streams(const A16* input, const __nv_bfloat16* weight,
+__device__ __forceinline__ void normalize_body(const A16* input, const __nv_bfloat16* weight,
                                    A16* normalized, float eps, unsigned* completion=nullptr) {
     const int stream = blockIdx.x, token = blockIdx.y, tid = threadIdx.x;
     if(completion && stream==0 && token==0 && tid<8)completion[tid]=0;
@@ -49,6 +49,12 @@ __global__ void normalize_streams(const A16* input, const __nv_bfloat16* weight,
             static_cast<Acc>(detail::a16_value(input[base + d])) * inverse *
             (Acc{1} + static_cast<Acc>(detail::a16_value(weight[stream * 2048 + d]))));
     }
+}
+
+template<class A16>
+__global__ void normalize_streams(const A16* input,const __nv_bfloat16* weight,A16* normalized,
+                                  float eps,unsigned* completion=nullptr){
+    normalize_body(input,weight,normalized,eps,completion);
 }
 
 template<class A16>
@@ -511,7 +517,7 @@ __device__ __forceinline__ void hc_receive_down(HcDownPackets boxes,int rank,uns
     __syncthreads();
 }
 
-__global__ void hc_down_receive(HcDownPackets boxes,int rank,unsigned* epoch,__half* output,
+__device__ __forceinline__ void hc_down_receive_body(HcDownPackets boxes,int rank,unsigned* epoch,__half* output,
                                __half* instruction_image,int tokens){
     const unsigned generation=*epoch;
     hc_receive_down(boxes,rank,generation&1U,output,instruction_image,tokens);
@@ -525,6 +531,11 @@ __global__ void hc_down_receive(HcDownPackets boxes,int rank,unsigned* epoch,__h
     }
     __syncthreads();
     if(threadIdx.x==0)*epoch=generation+1U;
+}
+
+__global__ void hc_down_receive(HcDownPackets boxes,int rank,unsigned* epoch,__half* output,
+                               __half* instruction_image,int tokens){
+    hc_down_receive_body(boxes,rank,epoch,output,instruction_image,tokens);
 }
 
 // Four K64 producer warps per stream expose the HC up projection and its
@@ -764,7 +775,7 @@ __global__ __launch_bounds__(128,2) void hc_up_shards(
     __half* image,int tokens,int rank,HcDownPackets boxes,const unsigned* epoch){
     hc_up_body<128>(input,weight,normalized,image,tokens,rank,boxes,(*epoch^1U)&1U);
 }
-__global__ void hc_up_receive(HcDownPackets boxes,int rank,const unsigned* epoch,int tokens,__half* output){
+__device__ __forceinline__ void hc_up_receive_body(HcDownPackets boxes,int rank,const unsigned* epoch,int tokens,__half* output){
     const unsigned phase=(*epoch^1U)&1U;
     const int at=blockIdx.x*blockDim.x+threadIdx.x;
     if(at>=tokens*4*64*4)return;
@@ -776,6 +787,41 @@ __global__ void hc_up_receive(HcDownPackets boxes,int rank,const unsigned* epoch
     hc_packet_store(address,~0ULL);
 }
 
+
+__global__ void hc_up_receive(HcDownPackets boxes,int rank,const unsigned* epoch,int tokens,__half* output){
+    hc_up_receive_body(boxes,rank,epoch,tokens,output);
+}
+
+struct HcRows {
+    const __half* input;
+    __half *mixed,*gates,*normalized,*down,*image;
+    float* partial;
+    unsigned *completion,*epoch;
+    HcDownPackets boxes;
+};
+struct HcBatch { HcRows lane[8]; };
+__global__ void batch_normalize(const __grid_constant__ HcBatch batch,const __nv_bfloat16* norm,float eps){
+    const auto& l=batch.lane[blockIdx.z];
+    normalize_body(l.input,norm,l.normalized,eps,l.completion);
+}
+__global__ __launch_bounds__(256,2) void batch_down(const __grid_constant__ HcBatch batch,int rank,
+    const __nv_bfloat16* down,const __nv_bfloat16* injection){
+    const auto& l=batch.lane[blockIdx.y];
+    hc_down_body<5,true>(l.normalized,down,injection,l.down,l.gates,l.partial,l.completion,rank,l.boxes,*l.epoch&1U);
+}
+__global__ void batch_receive_down(const __grid_constant__ HcBatch batch,int rank){
+    const auto& l=batch.lane[blockIdx.y];
+    hc_down_receive_body(l.boxes,rank,l.epoch,l.down,l.image,5);
+}
+__global__ __launch_bounds__(128,2) void batch_up(const __grid_constant__ HcBatch batch,int rank,
+    const __nv_bfloat16* up){
+    const auto& l=batch.lane[blockIdx.y];
+    hc_up_body<128>(l.down,up,l.normalized,l.image,5,rank,l.boxes,(*l.epoch^1U)&1U);
+}
+__global__ void batch_receive_up(const __grid_constant__ HcBatch batch,int rank){
+    const auto& l=batch.lane[blockIdx.y];
+    hc_up_receive_body(l.boxes,rank,l.epoch,5,l.mixed);
+}
 
 struct HcBranchSources {const __half* rank[4];};
 // A normalized row starts as soon as its own token's reduced branch is
@@ -1310,6 +1356,60 @@ static HcDownPackets validate_hc_tp4(std::span<const Tensor> input,std::span<con
         boxes.rank[r]=static_cast<unsigned long long*>(packets[r].data);
     }
     return boxes;
+}
+
+template<class Arena>
+static void batch_buffers(Arena& arena,HcRows& l){
+    l.normalized=static_cast<__half*>(arena.alloc(DType::FP16,{8192,5}).data);
+    l.down=static_cast<__half*>(arena.alloc(DType::FP16,{256,5}).data);
+    l.image=static_cast<__half*>(arena.alloc(DType::FP16,{256,5}).data);
+    l.partial=static_cast<float*>(arena.alloc(DType::FP32,{256,5,128}).data);
+    l.completion=static_cast<unsigned*>(arena.alloc(DType::I32,{8}).data);
+}
+
+std::size_t gated_residual_batch_workspace_bytes(){
+    WorkspaceLayoutBuilder layout;
+    HcBatch batch{};
+    for(auto& l:batch.lane)batch_buffers(layout,l);
+    return layout.peak_bytes();
+}
+
+void gated_residual_mix_batch_tp4(const std::array<GatedResidualLane,8>& lanes,
+    const std::array<GatedResidualWeights,4>& weights,float eps,
+    std::array<WorkspaceArena*,4> workspace,const ExecutionContext& execution,const PeerEvents& events){
+    HcDownPackets packets[8];
+    for(int i=0;i<8;++i){
+        const auto& l=lanes[i];
+        packets[i]=validate_hc_tp4(l.input,weights,eps,l.mixed,l.gates,l.packets,l.epochs,
+            workspace,execution,events,{},{});
+        if(l.input[0].ne[2]!=5)throw std::invalid_argument("packed TP4 HC requires T5");
+    }
+    for(int r=0;r<4;++r){
+        if(!weights[r].injection.data)throw std::invalid_argument("packed TP4 HC requires injection");
+    }
+    for(int r=0;r<4;++r){
+        CUDA_CHECK(cudaSetDevice(execution.dev[r]->device));
+        auto stream=execution.dev[r]->stream;
+        auto scope=workspace[r]->scope();
+        HcBatch batch{};
+        for(int i=0;i<8;++i){
+            auto& l=batch.lane[i];
+            l.input=static_cast<const __half*>(lanes[i].input[r].data);
+            l.mixed=static_cast<__half*>(lanes[i].mixed[r].data);
+            l.gates=static_cast<__half*>(lanes[i].gates[r].data);
+            l.epoch=static_cast<unsigned*>(lanes[i].epochs[r].data);
+            l.boxes=packets[i];
+            batch_buffers(*workspace[r],l);
+        }
+        const auto& w=weights[r];
+        batch_normalize<<<dim3(4,5,8),256,0,stream>>>(batch,static_cast<const __nv_bfloat16*>(w.norm.data),eps);
+        batch_down<<<dim3(36,8),256,0,stream>>>(batch,r,static_cast<const __nv_bfloat16*>(w.down.data),
+            static_cast<const __nv_bfloat16*>(w.injection.data));
+        batch_receive_down<<<dim3(1,8),256,0,stream>>>(batch,r);
+        batch_up<<<dim3(64,8),128,0,stream>>>(batch,r,static_cast<const __nv_bfloat16*>(w.up.data));
+        batch_receive_up<<<dim3(40,8),128,0,stream>>>(batch,r);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 void gated_residual_mix_tp4(std::span<const Tensor> input,std::span<const GatedResidualWeights> weights,

@@ -47,6 +47,21 @@ void test_vision(const std::string& ranks,const std::string& config,const std::s
     constexpr std::size_t channels=3,frames=2,patch=16,features=channels*frames*patch*patch;
     constexpr std::size_t image_tokens=66,video_tokens=1100;
     qwen4::Frontend vision(ranks,config,generation,image_tokens+video_tokens);
+    qwen4::Frontend screen(ranks,config,generation,image_tokens,image_tokens,1<<20,true);
+    auto flat=image_input();
+    auto& pixels=flat.messages.front().parts[1].media.bytes;
+    std::fill(pixels.end()-352*192*3,pixels.end(),127);
+    pixels[pixels.size()-352*192*3+32*3]=255;
+    const auto compact=screen.prepare(std::move(flat));
+    const auto& selected=compact.vision_items.front();
+    require(selected.selected_rows==std::vector<int>{0,1,3,6,9,33,36,39,42} &&
+            selected.token_spans.front().count==9 && selected.patches.size()==264*features,
+            "screen selection lost foreground or changed tower extent");
+    const auto offset=selected.token_spans.front().begin;
+    const auto compact_length=compact.ids.size();
+    require(compact.positions[compact_length+offset+5]==compact.positions[compact_length+offset]+3 &&
+            compact.positions[2*compact_length+offset+8]==compact.positions[2*compact_length+offset]+9,
+            "screen selection must preserve original grid coordinates");
     auto input=image_input();
     const auto video=read(std::filesystem::path(NINFER_SOURCE_DIR)/"examples/cli/media/temporal_events.mp4");
     input.messages.front().parts.push_back({.kind=MessagePartKind::Media,
@@ -62,6 +77,9 @@ void test_vision(const std::string& ranks,const std::string& config,const std::s
 
     const auto& image=media.vision_items.front();
     const auto repeat=vision.prepare(image_input());
+    require(repeat.preparation.media_cache_hits==1 && repeat.preparation.built_patch_bytes==0 &&
+        repeat.vision_items.front().patches.data()==image.patches.data(),
+        "Qwen4 repeated image must reuse immutable patches");
     require(image.content_digest==repeat.vision_items.front().content_digest,
         "Qwen4 identical image identity changed");
     auto changed_input=image_input();changed_input.messages.front().parts[1].media.bytes.back()^=1;

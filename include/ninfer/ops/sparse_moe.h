@@ -73,6 +73,8 @@ struct Nvfp4SparseMoeWeights {
 // A16 rank-output boundary are retained. This numerical profile uses the same
 // FP64 oracle.
 // SM70 FP16 I128 T7/T8 down groups equal experts across the active token rows.
+// Packed N8K32 W13 also groups T9..64 in blocks of up to eight routes
+// per expert. Shared outputs and route weights retain their ordered merge.
 // One output-tile CTA owns its compact expert list, FP32 routed products,
 // chronological FP64 shared dots and ordered FP64 merge. The shared dot uses
 // FP64 at every request width so verifier batching preserves the qualified
@@ -93,7 +95,7 @@ enum class DraftMoeDownLayout { Bf16Rows, VoltaFp16K4Pairs };
 
 // Native Qwen4 MTP banks use logical extents [2048,2*I,256] and [I,2048,256].
 // VoltaFp16K4Pairs stores the original fast W2 BF16-to-FP16 instruction operands
-// in (0,4,1,5,2,6,3,7) order per K8. It admits SM70 one-token FP16 I128/I256 calls.
+// in (0,4,1,5,2,6,3,7) order per K8. It admits SM70 FP16 T1 I128/I256 and T8 I128 calls.
 // The one-token FP16 I128 fast path requires a 16-byte-aligned activation row.
 struct Bf16SparseMoeWeights {
     Tensor router,shared_gate;

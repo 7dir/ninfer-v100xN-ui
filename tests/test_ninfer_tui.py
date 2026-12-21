@@ -230,14 +230,14 @@ class LaunchContract(unittest.TestCase):
                                    ('--ram-kv-window', '131072'), ('--draft-tokens', '4')):
                 self.assertEqual(command[command.index(flag) + 1], expected)
             self.assertIn('--volta-fast-decode', command)
-            self.assertIn('--no-prefix-reuse', command)
+            self.assertNotIn('--no-prefix-reuse', command)
             self.assertNotIn('--kv-capacity', command)
         settings.vision = True
         settings.vision_device = 'cpu'
         settings.validate()
         command = settings.command()
         self.assertEqual(command[command.index('--vision-device') + 1], 'cpu')
-        self.assertIn('--no-prefix-reuse', command)
+        self.assertNotIn('--no-prefix-reuse', command)
         settings.vision_device = 'gpu'
         with self.assertRaisesRegex(ValueError, 'RAM-KV requires TP2'):
             settings.validate()
@@ -247,7 +247,7 @@ class LaunchContract(unittest.TestCase):
             settings.validate()
         settings.ram_window = 131072
         settings.fast_decode = False
-        with self.assertRaisesRegex(ValueError, 'W8 requires TP2/TP4 Fast Decode'):
+        with self.assertRaisesRegex(ValueError, 'W8 and FC32 require TP2/TP4 Fast Decode'):
             settings.validate()
 
     def test_qwen4_tp2_w16_profile(self):
@@ -314,7 +314,7 @@ class LaunchContract(unittest.TestCase):
         self.assertEqual((settings.backend, settings.drafts, settings.draft_selection), ('mtp', 4, 'fixed'))
         settings.load(saved)
         self.assertEqual(settings.draft_selection, 'throughput')
-        for key, invalid in (('greedy', False), ('vision', True), ('ram_kv', True),
+        for key, invalid in (('greedy', False), ('ram_kv', True),
                              ('drafts', 4), ('tp', 2), ('draft_selection_interval', 0),
                              ('draft_selection', 'invalid'), ('presence_penalty', '1'),
                              ('frequency_penalty', '-1')):
@@ -383,6 +383,19 @@ class LaunchContract(unittest.TestCase):
             self.artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
 
         write_companion(True)
+        from tools.v100.launcher_command import runtime_environment
+        # Isolate this companion fixture from the developer's local indexed model.
+        with patch('tools.v100.ninfer_tui.ROOT', self.artifact.parent):
+            settings.apply_profile('computer-use')
+        self.assertEqual((settings.backend, settings.drafts), ('mtp', 4))
+        self.assertIn('--no-thinking', settings.command())
+        self.assertIn('--vision-device gpu-tp4', settings.display_command())
+        self.assertIn('NINFER_QWEN4_SCREEN=0', settings.display_command())
+        self.assertEqual(runtime_environment(self.artifact.parent, self.artifact,
+                                             settings.command_settings())['NINFER_QWEN4_SCREEN'], '0')
+        settings.apply_profile('tp4-dflash7')
+        self.assertNotIn('NINFER_QWEN4_SCREEN', settings.display_command())
+        self.assertNotIn('--no-thinking', settings.command())
         for profile, selection, lanes in (('tp4-dflash7-c8', 'fixed', 8), ('tp4-adaptive-c8', 'throughput', 8),
                                           ('tp4-adaptive', 'throughput', 1), ('tp4-dflash7', 'fixed', 1)):
             with self.subTest(profile=profile):
@@ -408,8 +421,13 @@ class LaunchContract(unittest.TestCase):
         settings.qwen4_df2_long_context = True
         settings.validate()
         self.assertIn('--qwen4-df2-long-context', settings.command())
+        for device in ('cpu', 'gpu'):
+            with patch.object(settings, 'vision', True), patch.object(settings, 'vision_device', device):
+                settings.validate()
+                self.assertIn('--vision', settings.command())
+                self.assertIn('--qwen4-df2-long-context', settings.command())
         for name, value in (('max_concurrency', 8), ('draft_selection', 'throughput'), ('tp', 2),
-                            ('fast_decode', False), ('vision', True), ('ram_kv', True)):
+                            ('fast_decode', False), ('ram_kv', True)):
             with self.subTest(long_df2=name), patch.object(settings, name, value), self.assertRaises(ValueError):
                 settings.validate()
         settings.apply_profile('tp4-adaptive')
@@ -479,7 +497,7 @@ class LaunchContract(unittest.TestCase):
         qwen4, profile = default_settings(Path(sys.executable), '35b')
         launcher = Launcher(self.settings, 'custom', preferences, {'35b': (qwen4, profile)})
         launcher.switch_model('35b')
-        self.assertEqual(launcher.settings.context, 262144)
+        self.assertEqual(launcher.settings.context, qwen4.context)
         self.assertEqual(launcher.settings.api_key, '')
         self.assertNotIn('pp', [key for key, _, _ in launcher.visible_fields])
         launcher.settings.context = 262144
@@ -681,7 +699,7 @@ class LaunchContract(unittest.TestCase):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 140, 0, 0))
-        env = dict(os.environ, TERM='xterm-256color')
+        env = dict(os.environ, TERM='xterm-256color', NINFER_35B_ARTIFACT=str(root / 'missing.ninfer'))
         process = subprocess.Popen([sys.executable, '-m', 'tools.v100.ninfer_tui',
                                     '--settings', str(preferences)],
                                    cwd=Path(__file__).resolve().parents[1], env=env,
@@ -706,9 +724,9 @@ class LaunchContract(unittest.TestCase):
                     except OSError:
                         break
             self.assertIn(text, captured, captured.decode(errors='replace'))
-        expect(b'NInfer V100')
+        expect(b'fly / Model')
         os.write(master, b'fj\n')
-        expect('推荐 · TP4 固定 DF2-7'.encode())
+        expect('推荐 · TP4 全速 MTP4'.encode())
         os.write(master, b'f\n')
         expect(b'Profile: custom')
         os.write(master, b's')

@@ -185,12 +185,9 @@ int main() {
                           serve_usage_text("ninfer-serve").find("--draft-selection-interval") != std::string::npos,
                       "server help omits adaptive proposer selection");
 
-    bool dflash_vision_rejected = false;
-    try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "15",
-                     "--vision"});
-    } catch (const std::invalid_argument&) { dflash_vision_rejected = true; }
-    failures += check(dflash_vision_rejected, "DFlash and Vision were accepted together");
+    const auto multimodal = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash", "--draft-tokens", "7", "--vision"});
+    failures += check(multimodal.enable_vision && multimodal.speculative.backend == ninfer::SpeculativeBackend::DFlash,
+                      "Qwen4 DFlash Vision options must reach target validation");
 
     bool implicit_backend_rejected = false;
     try {
@@ -378,6 +375,22 @@ int main() {
                                      "--pending-timeout-ms", "120000"});
     failures += check(ram_deadline.pending_timeout_ms == 120000,
                       "concurrent RAM KV replaced an explicit pending timeout");
+    const auto qwen4_fit = parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1",
+                                  "--max-context", "1048576", "--kv-capacity", "auto", "--prefill-chunk", "8192",
+                                  "--spec", "mtp", "--draft-tokens", "4", "--volta-fast-decode", "--qwen4-hcx-w16",
+                                  "--qwen4-short-dense-attention", "--vision", "--vision-device", "cpu"});
+    failures += check(!qwen4_fit.ram_kv.gpu_tokens && qwen4_fit.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
+                          qwen4_fit.kv_capacity.automatic_headroom_bytes == (160ULL << 20),
+                      "Qwen4 TP2 complete KV must size the context without activating the host archive");
+    const auto qwen4_auto = parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1",
+                                   "--max-context", "1048576", "--ram-kv-window", "auto",
+                                   "--ram-kv-ratio", "1", "--prefill-chunk", "8192", "--spec", "mtp",
+                                   "--draft-tokens", "4", "--volta-fast-decode", "--qwen4-hcx-w16",
+                                   "--qwen4-short-dense-attention", "--vision", "--vision-device", "cpu"});
+    failures += check(qwen4_auto.ram_kv.gpu_tokens == 1048576 &&
+                          qwen4_auto.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
+                          qwen4_auto.kv_capacity.automatic_headroom_bytes == (160ULL << 20),
+                      "Qwen4 TP2 RAM window must use startup sizing without shrinking logical context");
     const auto ram_auto = parse({"ninfer-serve", "model.ninfer", "--max-context", "170000",
                                   "--max-concurrency", "2", "--ram-kv-window", "auto"});
     failures += check(ram_auto.ram_kv.gpu_tokens == 100032 &&

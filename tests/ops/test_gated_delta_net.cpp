@@ -261,7 +261,7 @@ int distinct_state_case(const Case& test_case, std::uint32_t seed,bool fp16=fals
 }
 
 int snapshot_case(const Case& test_case, int slots, int initial_slot, int snapshot_base_slot,
-                  std::uint32_t seed,bool fp16=false,int state_offset=0,int qk_offset=0) {
+                  std::uint32_t seed,bool fp16=false,int state_offset=0,int qk_offset=0,bool packed=false) {
     const auto activation=fp16?DType::FP16:DType::BF16;
     const gdn_ref::Inputs in = make_inputs(test_case,seed,fp16);
     const float scale        = 1.0f / std::sqrt(static_cast<float>(kStateDim));
@@ -345,7 +345,7 @@ int snapshot_case(const Case& test_case, int slots, int initial_slot, int snapsh
         test_case.tokens <= ops::kGdnShortReplayCapacity && test_case.normalize_qk &&
         state_offset == 0 && qk_offset == 0) {
         const auto expected_output = from_device<std::uint16_t>(out.data(), in.v.size());
-        const int record_capacity=test_case.tokens<=5?5:ops::kGdnShortReplayCapacity;
+        const int record_capacity=test_case.tokens<=5 && !packed?5:ops::kGdnShortReplayCapacity;
         GuardedDeviceBuffer records(ops::kGdnShortReplayRowWords * test_case.value_heads *
                                     record_capacity * sizeof(float));
         records.fill(0x5a);
@@ -366,7 +366,7 @@ int snapshot_case(const Case& test_case, int slots, int initial_slot, int snapsh
                                  from_device<float>(state_data, initial_states.size()), initial_states);
         const auto factors=from_device<float>(records.data(),
             ops::kGdnShortReplayRowWords*test_case.value_heads*record_capacity);
-        if(test_case.tokens==8 && test_case.value_heads==8 && slots>=17){
+        if((packed || test_case.tokens==8) && test_case.value_heads==8 && slots>=17){
             auto gains=to_device(std::vector<std::uint16_t>(128,0x3f80));
             Tensor gain(gains.p,DType::BF16,{128});
             auto ids=to_device_i32({0,1,2,3,4,5,6,7});
@@ -377,13 +377,13 @@ int snapshot_case(const Case& test_case, int slots, int initial_slot, int snapsh
                 lanes[i]={q,k,v,g,beta,states_tensor,
                     Tensor(static_cast<int*>(ids.p)+i,DType::I32,{1}),
                     Tensor(static_cast<float*>(rec.data())+i*factors.size(),DType::FP32,{ops::kGdnShortReplayRowWords,8,8}),
-                    Tensor(static_cast<std::uint16_t*>(raw.data())+i*in.v.size(),DType::FP16,{128,8,8}),v,
-                    Tensor(static_cast<std::uint16_t*>(norm.data())+i*in.v.size(),DType::FP16,{128,8,8})};
+                    Tensor(static_cast<std::uint16_t*>(raw.data())+i*in.v.size(),DType::FP16,{128,8,test_case.tokens}),v,
+                    Tensor(static_cast<std::uint16_t*>(norm.data())+i*in.v.size(),DType::FP16,{128,8,test_case.tokens})};
             }
             ops::gdn_record_norm_batch(lanes,scale,gain,1.e-6F,nullptr);
             GuardedDeviceBuffer reference_record(records.bytes()),reference_raw(out.bytes()),reference_norm(out.bytes());
             Tensor ref_record(reference_record.data(),DType::FP32,{ops::kGdnShortReplayRowWords,8,8});
-            Tensor ref_raw(reference_raw.data(),DType::FP16,{128,8,8}),ref_norm(reference_norm.data(),DType::FP16,{128,8,8});
+            Tensor ref_raw(reference_raw.data(),DType::FP16,{128,8,test_case.tokens}),ref_norm(reference_norm.data(),DType::FP16,{128,8,test_case.tokens});
             for(const auto& lane:lanes){
                 reference_record.fill(0x5a);
                 ops::gated_delta_net_record_short_fp16(q,k,v,g,beta,scale,states_tensor,lane.initial,ref_record,ref_raw,nullptr);
@@ -422,7 +422,7 @@ int snapshot_case(const Case& test_case, int slots, int initial_slot, int snapsh
             for(int change=0;change<2;++change){
                 std::array<int,8> accepted,base;
                 for(int i=0;i<8;++i){
-                    accepted[i]=change?8-i:i+1;
+                    accepted[i]=1+(change?7-i:i)%test_case.tokens;
                     base[i]=(i+change)%2?9:1;
                     for(int layer=0;layer<layers;++layer){
                         auto image=initial_states;
@@ -876,6 +876,7 @@ int main(int argc,char** argv) {
     if(argc==2 && std::string_view(argv[1])=="--tp4-verifier8"){
         failures+=snapshot_case({"FP16 T4 record capacity5 control",4,8,4,true},17,16,1,26004u,true);
         failures+=snapshot_case({"FP16 T5 record capacity5 control",4,8,5,true},17,16,1,26005u,true);
+        failures+=snapshot_case({"FP16 T5 packed record capacity8",4,8,5,true},17,16,1,26015u,true,0,0,true);
         failures+=snapshot_case({"FP16 T6 record/fold",4,8,6,true},17,16,1,26006u,true);
         for(int width:{7,8}){
             failures+=snapshot_case({"FP16 TP4 verifier8",4,8,width,true},17,16,1,27000u+width,true);
@@ -884,7 +885,7 @@ int main(int argc,char** argv) {
             failures+=snapshot_case({"FP16 TP4 verifier8 unaligned Q/K",4,8,width,true},17,16,1,30000u+width,true,0,1);
             failures+=snapshot_case({"BF16 TP4 verifier8 control",4,8,width,true},17,16,1,31000u+width);
         }
-        std::cout<<(failures?"FAIL":"PASS")<<" TP4 T7/T8 GDN complete snapshot FP64, changed-input Graph, source/base slots and guards\n";
+        std::cout<<(failures?"FAIL":"PASS")<<" TP4 T5/T7/T8 GDN complete snapshot FP64, changed-input Graph, source/base slots and guards\n";
         return failures?1:0;
     }
     if(argc!=1)return 2;
